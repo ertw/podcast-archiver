@@ -1,0 +1,17 @@
+[project]
+name = "podcast-archiver"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "ffmpeg-python>=0.2.0",
+    "pgvector>=0.4.2",
+    "psycopg[binary]>=3.3.2",
+    "pyannote-audio>=3.4.0",
+    "sqlalchemy>=2.0.45",
+    "whisperx",
+]
+
+[tool.uv.sources]
+whisperx = { git = "https://github.com/m-bain/whisperx.git" }
