@@ -1,4 +1,5 @@
 # database.py
+import os
 from datetime import datetime
 from typing import List, Optional
 
@@ -7,6 +8,15 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship,
 from sqlalchemy.dialects.postgresql import UUID
 from pgvector.sqlalchemy import Vector
 import uuid
+
+# Database URL - can be overridden via environment variable
+DATABASE_URL = os.getenv(
+    "DATABASE_URL",
+    "postgresql+psycopg://admin:password@localhost:5433/podcasts"
+)
+
+# Global engine instance
+engine = create_engine(DATABASE_URL)
 
 # 1. Setup the Base
 class Base(DeclarativeBase):

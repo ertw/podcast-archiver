@@ -2,11 +2,7 @@
 import uuid
 from sqlalchemy import text, select
 from sqlalchemy.orm import Session
-from database import Base, create_engine, Speaker, Series
-
-# Connection String
-DATABASE_URL = "postgresql+psycopg://admin:password@localhost:5433/podcasts"
-engine = create_engine(DATABASE_URL)
+from database import Base, engine, Speaker, Series
 
 def init_db():
     # 1. Enable Extensions
