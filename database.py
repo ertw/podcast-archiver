@@ -55,6 +55,9 @@ class Episode(Base):
     # Processing Status (Useful for pipeline management)
     is_processed: Mapped[bool] = mapped_column(Boolean, default=False)
     
+    # Content hash for deduplication (SHA-256 of source file, first 16 chars)
+    source_hash: Mapped[Optional[str]] = mapped_column(String(64), unique=True, index=True)
+    
     # Relationships
     series: Mapped["Series"] = relationship(back_populates="episodes")
     segments: Mapped[List["Segment"]] = relationship(back_populates="episode", cascade="all, delete-orphan")

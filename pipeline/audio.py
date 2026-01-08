@@ -3,6 +3,7 @@
 Audio normalization and metadata extraction.
 Converts input audio files to 16kHz mono WAV using FFmpeg.
 """
+import hashlib
 import subprocess
 import json
 from datetime import datetime
@@ -13,6 +14,29 @@ import ffmpeg
 from config import get_config
 from pipeline.exceptions import AudioProcessingError, MetadataExtractionError
 from pipeline.models import AudioMetadata
+
+
+def get_file_hash(file_path: Path, chunk_size: int = 65536) -> str:
+    """
+    Generate a SHA-256 hash of file contents.
+    
+    Used for:
+    - Deterministic WAV file naming
+    - Deduplication (detecting already-processed files)
+    
+    Args:
+        file_path: Path to the file to hash.
+        chunk_size: Bytes to read at a time (default 64KB).
+        
+    Returns:
+        First 16 characters of the hex-encoded SHA-256 hash.
+        This provides sufficient uniqueness for deduplication.
+    """
+    sha256 = hashlib.sha256()
+    with open(file_path, "rb") as f:
+        for chunk in iter(lambda: f.read(chunk_size), b""):
+            sha256.update(chunk)
+    return sha256.hexdigest()[:16]
 
 
 def get_audio_duration(file_path: Path) -> float | None:
@@ -113,19 +137,23 @@ def extract_metadata(file_path: Path) -> AudioMetadata:
 def normalize_audio(
     input_path: Path,
     output_dir: Path | None = None,
-) -> tuple[Path, AudioMetadata]:
+) -> tuple[Path, AudioMetadata, str]:
     """
     Convert audio file to 16kHz mono WAV format.
     
     This is the standard format required by WhisperX and PyAnnote.
     Also extracts metadata from the original file before conversion.
     
+    Uses content-based hashing for deterministic filenames:
+    - Same input file always produces same output filename
+    - If WAV already exists, skips conversion (idempotent)
+    
     Args:
         input_path: Path to the input audio file (MP3, M4A, etc.)
         output_dir: Directory for output WAV. Defaults to config.output_wav_dir.
         
     Returns:
-        Tuple of (wav_path, metadata).
+        Tuple of (wav_path, metadata, source_hash).
         
     Raises:
         AudioProcessingError: If FFmpeg conversion fails.
@@ -143,6 +171,9 @@ def normalize_audio(
             file_path=input_path
         )
     
+    # Generate content hash for deterministic naming and deduplication
+    source_hash = get_file_hash(input_path)
+    
     # Extract metadata from original file (before conversion)
     try:
         metadata = extract_metadata(input_path)
@@ -153,20 +184,22 @@ def normalize_audio(
             original_format=input_path.suffix.lower().lstrip(".")
         )
     
-    # Determine output path
+    # Determine output path using hash-based naming
     if output_dir is None:
         output_dir = get_config().output_wav_dir
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     
-    # Generate output filename
-    output_path = output_dir / f"{input_path.stem}.wav"
+    # Deterministic filename based on content hash
+    output_path = output_dir / f"{source_hash}.wav"
     
-    # Handle filename conflicts
-    counter = 1
-    while output_path.exists():
-        output_path = output_dir / f"{input_path.stem}_{counter}.wav"
-        counter += 1
+    # If WAV already exists with this hash, skip conversion (idempotent)
+    if output_path.exists():
+        # Still update duration from existing file
+        converted_duration = get_audio_duration(output_path)
+        if converted_duration:
+            metadata.duration_seconds = converted_duration
+        return output_path, metadata, source_hash
     
     try:
         # FFmpeg conversion: 16kHz, mono, 16-bit PCM WAV
@@ -195,7 +228,7 @@ def normalize_audio(
     if converted_duration:
         metadata.duration_seconds = converted_duration
     
-    return output_path, metadata
+    return output_path, metadata, source_hash
 
 
 def validate_audio_file(file_path: Path) -> bool:

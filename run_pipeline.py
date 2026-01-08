@@ -10,6 +10,9 @@ with Session(engine) as session:
         session=session
     )
     
+    # Commit the transaction to persist data
+    session.commit()
+    
     print(f"\n📻 Episode: {episode.title}")
     print(f"   Series: {episode.series.title}")
     print(f"   Duration: {episode.duration_seconds:.1f}s")

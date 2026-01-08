@@ -32,6 +32,8 @@ from pipeline import _torch_compat  # noqa: F401
 from pipeline.processor import (
     process_episode,
     process_batch,
+    import_directory,
+    is_already_processed,
     clear_all_caches,
 )
 
@@ -64,6 +66,7 @@ from pipeline.audio import (
     normalize_audio,
     extract_metadata,
     validate_audio_file,
+    get_file_hash,
 )
 
 from pipeline.transcription import (
@@ -99,6 +102,8 @@ __all__ = [
     # Main entry points
     "process_episode",
     "process_batch",
+    "import_directory",
+    "is_already_processed",
     "clear_all_caches",
     
     # Data models
@@ -125,6 +130,7 @@ __all__ = [
     "normalize_audio",
     "extract_metadata",
     "validate_audio_file",
+    "get_file_hash",
     
     # Transcription functions
     "transcribe",
