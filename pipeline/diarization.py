@@ -15,6 +15,8 @@ from config import get_config
 from pipeline.exceptions import DiarizationError
 from pipeline.models import DiarizationResult, SpeakerTurn, SpeakerEmbedding
 
+# PyTorch 2.6 compatibility patch is applied in pipeline/_torch_compat.py
+
 
 # Module-level model cache
 _pipeline_cache: dict[str, object] = {}

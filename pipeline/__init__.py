@@ -24,6 +24,10 @@ Components:
     - processor: Main orchestrator
 """
 
+# IMPORTANT: Apply PyTorch 2.6 compatibility patch FIRST, before any other imports
+# that might trigger torch.load (pyannote, whisperx, etc.)
+from pipeline import _torch_compat  # noqa: F401
+
 # Main entry points
 from pipeline.processor import (
     process_episode,

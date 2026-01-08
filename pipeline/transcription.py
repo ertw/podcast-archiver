@@ -13,6 +13,8 @@ from config import get_config, PipelineConfig
 from pipeline.exceptions import TranscriptionError
 from pipeline.models import TranscriptResult, TranscriptSegment, Word
 
+# PyTorch 2.6 compatibility patch is applied in pipeline/_torch_compat.py
+
 
 # Module-level model cache to avoid reloading
 _model_cache: dict[str, object] = {}
@@ -20,19 +22,21 @@ _model_cache: dict[str, object] = {}
 
 def _get_device() -> str:
     """
-    Determine the best available compute device.
+    Determine the best available compute device for WhisperX.
+    
+    Note: WhisperX uses faster-whisper/CTranslate2 which does NOT support MPS.
+    Only CPU and CUDA are available for transcription.
     
     Returns:
-        Device string: 'mps' for Apple Silicon, 'cuda' for NVIDIA, 'cpu' fallback.
+        Device string: 'cuda' for NVIDIA, 'cpu' otherwise.
     """
     config = get_config()
     preferred = config.device
     
-    if preferred == "mps" and torch.backends.mps.is_available():
-        return "mps"
-    elif preferred == "cuda" and torch.cuda.is_available():
+    if preferred == "cuda" and torch.cuda.is_available():
         return "cuda"
     else:
+        # MPS not supported by CTranslate2/faster-whisper, fall back to CPU
         return "cpu"
 
 
