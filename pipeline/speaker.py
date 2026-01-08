@@ -15,8 +15,8 @@ from pipeline.exceptions import SpeakerMatchingError
 from pipeline.models import SpeakerEmbedding
 
 
-# Expected embedding dimension (PyAnnote default)
-EMBEDDING_DIM = 192
+# Expected embedding dimension (pyannote/embedding uses wespeaker which outputs 512-dim)
+EMBEDDING_DIM = 512
 
 
 def _validate_embedding(embedding: list[float]) -> None:
@@ -28,7 +28,9 @@ def _validate_embedding(embedding: list[float]) -> None:
     """
     if len(embedding) != EMBEDDING_DIM:
         raise SpeakerMatchingError(
-            f"Invalid embedding dimension: expected {EMBEDDING_DIM}, got {len(embedding)}",
+            f"Invalid embedding dimension: expected {EMBEDDING_DIM}, got {len(embedding)}. "
+            f"Check that your pyannote embedding model matches EMBEDDING_DIM in speaker.py "
+            f"and Vector() size in database.py",
             embedding_dim=len(embedding)
         )
 
@@ -183,6 +185,7 @@ def get_speaker_mapping(
     
     for label, speaker_emb in speaker_embeddings.items():
         try:
+            print(f"      Processing speaker {label} (embedding dim: {len(speaker_emb.embedding)})")
             speaker, is_new = match_or_create_speaker(
                 session,
                 speaker_emb.embedding,
@@ -192,16 +195,20 @@ def get_speaker_mapping(
             mapping[label] = speaker
             
             if is_new:
-                print(f"Created new speaker: {speaker.name}")
+                print(f"      → Created new speaker: {speaker.name}")
             else:
-                print(f"Matched {label} to existing speaker: {speaker.name}")
+                print(f"      → Matched {label} to existing speaker: {speaker.name}")
                 
         except SpeakerMatchingError as e:
             # If matching fails for one speaker, use a fallback
-            print(f"Warning: Could not match speaker {label}: {e}")
+            print(f"      ⚠️  Speaker matching failed for {label}: {e}")
+            print(f"         Falling back to Unknown Speaker")
             # Try to find or create "Unknown Speaker" as fallback
             fallback = get_or_create_unknown_speaker(session)
             mapping[label] = fallback
+    
+    if not speaker_embeddings:
+        print(f"      ⚠️  No speaker embeddings available - speaker separation may fail")
     
     return mapping
 

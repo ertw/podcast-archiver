@@ -71,9 +71,8 @@ class Speaker(Base):
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     name: Mapped[str] = mapped_column(String, default="Unknown Speaker")
     
-    # The 'Voice Fingerprint'. PyAnnote default embeddings are usually size 192 or 512.
-    # We use 192 here as a placeholder for standard PyAnnote embeddings.
-    embedding: Mapped[Optional[List[float]]] = mapped_column(Vector(192))
+    # The 'Voice Fingerprint'. PyAnnote's pyannote/embedding uses wespeaker (512-dim).
+    embedding: Mapped[Optional[List[float]]] = mapped_column(Vector(512))
     
     # Verification flag: "True" means a human confirmed this identity.
     # "False" means the AI guessed it or created a placeholder.
