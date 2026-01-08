@@ -9,5 +9,8 @@ wheels/
 # postgres
 pg_data/
 
+# temporary artifacts
+processed_audio/
+
 # Virtual environments
 .venv
