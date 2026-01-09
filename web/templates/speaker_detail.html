@@ -1,0 +1,76 @@
+{% extends "base.html" %}
+
+{% block title %}{{ speaker.name }} - Podcast Archiver{% endblock %}
+
+{% block content %}
+<div class="speaker-detail">
+    <div class="speaker-header">
+        <h2>
+            <span id="speaker-name" class="speaker-name {% if speaker.is_verified %}verified{% endif %}">
+                {{ speaker.name }}
+            </span>
+        </h2>
+        <span class="status-badge {% if speaker.is_verified %}verified{% else %}unverified{% endif %}">
+            {% if speaker.is_verified %}✓ Verified{% else %}○ Not verified{% endif %}
+        </span>
+    </div>
+    
+    <div class="speaker-meta">
+        <span class="segment-count">{{ segment_count }} total segment{{ 's' if segment_count != 1 else '' }}</span>
+    </div>
+    
+    <div class="rename-section">
+        <h3>Assign Name</h3>
+        <form 
+            hx-post="/speakers/{{ speaker.id }}/rename" 
+            hx-target="#speaker-name" 
+            hx-swap="outerHTML"
+            class="rename-form">
+            <input 
+                type="text" 
+                name="name" 
+                value="{{ speaker.name }}" 
+                placeholder="Enter speaker name"
+                required
+                class="name-input">
+            <button type="submit" class="save-button">Save Name</button>
+        </form>
+    </div>
+    
+    <div class="segments-section">
+        <h3>Sample Segments ({{ segments|length }} of {{ segment_count }})</h3>
+        
+        {% if segments %}
+        <div class="segments-list">
+            {% for segment in segments %}
+            <div class="segment-card">
+                <div class="segment-header">
+                    <span class="segment-number">Sample {{ loop.index }} of {{ segments|length }}</span>
+                    <span class="segment-time">
+                        {{ "%.1f"|format(segment.start_time) }}s - {{ "%.1f"|format(segment.end_time) }}s
+                    </span>
+                </div>
+                
+                <div class="audio-player">
+                    <audio controls preload="metadata">
+                        <source src="/audio/{{ segment.episode.file_path | basename }}#t={{ segment.start_time }},{{ segment.end_time }}">
+                        Your browser does not support the audio element.
+                    </audio>
+                </div>
+                
+                <div class="transcript">
+                    <p>{{ segment.text }}</p>
+                </div>
+            </div>
+            {% endfor %}
+        </div>
+        {% else %}
+        <p class="empty-state">No segments found for this speaker.</p>
+        {% endif %}
+    </div>
+    
+    <div class="back-link">
+        <a href="/speakers">← Back to Speakers</a>
+    </div>
+</div>
+{% endblock %}

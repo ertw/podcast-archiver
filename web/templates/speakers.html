@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+
+{% block title %}Speakers - Podcast Archiver{% endblock %}
+
+{% block content %}
+<h2>Speakers</h2>
+
+<div class="speakers-grid">
+    {% for item in speakers %}
+    {% set speaker = item.speaker %}
+    {% set segment_count = item.segment_count %}
+    <div class="speaker-card {% if not speaker.is_verified %}unverified{% endif %}">
+        <div class="speaker-header">
+            <h3>
+                <a href="/speakers/{{ speaker.id }}">{{ speaker.name }}</a>
+            </h3>
+            <span class="status-badge {% if speaker.is_verified %}verified{% else %}unverified{% endif %}">
+                {% if speaker.is_verified %}✓ Verified{% else %}○ Not verified{% endif %}
+            </span>
+        </div>
+        <div class="speaker-meta">
+            <span class="segment-count">{{ segment_count }} segment{{ 's' if segment_count != 1 else '' }}</span>
+        </div>
+    </div>
+    {% endfor %}
+    
+    {% if not speakers %}
+    <p class="empty-state">No speakers found. Process some episodes first!</p>
+    {% endif %}
+</div>
+{% endblock %}
