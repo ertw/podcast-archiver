@@ -48,7 +48,7 @@ def find_similar_speaker(
     
     Args:
         session: SQLAlchemy session.
-        embedding: 192-dimensional voice embedding.
+        embedding: 512-dimensional voice embedding.
         threshold: Minimum similarity threshold. Defaults to config.
         
     Returns:
@@ -119,7 +119,7 @@ def match_or_create_speaker(
     
     Args:
         session: SQLAlchemy session.
-        embedding: 192-dimensional voice embedding.
+        embedding: 512-dimensional voice embedding.
         threshold: Similarity threshold. Defaults to config (0.85).
         label_hint: Optional hint for naming new speakers (e.g., "SPEAKER_00").
         
@@ -256,7 +256,7 @@ def update_speaker_embedding(
     Args:
         session: SQLAlchemy session.
         speaker_id: Speaker UUID.
-        new_embedding: New 192-dim embedding.
+        new_embedding: New 512-dim embedding.
         replace: If True, replace embedding. If False, average with existing.
         
     Returns:

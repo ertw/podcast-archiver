@@ -167,7 +167,7 @@ def extract_speaker_embedding(
         inference: Pre-loaded embedding inference (optional).
         
     Returns:
-        192-dimensional embedding vector.
+        512-dimensional embedding vector (averaged across frames).
     """
     if inference is None:
         inference = load_embedding_model()
@@ -175,16 +175,29 @@ def extract_speaker_embedding(
     # Create segment
     segment = Segment(start, end)
     
-    # Extract embedding
+    # Extract embedding - returns SlidingWindowFeature
     embedding = inference.crop(str(wav_path), segment)
     
-    # Convert to list
-    if isinstance(embedding, np.ndarray):
-        return embedding.flatten().tolist()
+    # Get the raw data from SlidingWindowFeature
+    # Shape is (num_frames, 512) where num_frames depends on segment duration
+    if hasattr(embedding, 'data'):
+        data = embedding.data
+    elif isinstance(embedding, np.ndarray):
+        data = embedding
     elif isinstance(embedding, torch.Tensor):
-        return embedding.cpu().numpy().flatten().tolist()
+        data = embedding.cpu().numpy()
     else:
-        return list(embedding)
+        data = np.array(embedding)
+    
+    # Ensure 2D shape (num_frames, embedding_dim)
+    if data.ndim == 1:
+        # Single frame - already 512-dim
+        return data.tolist()
+    
+    # Average across frames to get single representative embedding
+    averaged = np.mean(data, axis=0)
+    
+    return averaged.flatten().tolist()
 
 
 def diarize(
