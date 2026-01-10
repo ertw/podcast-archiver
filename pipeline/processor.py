@@ -160,7 +160,7 @@ def process_episode(
         print(f"      → Series: {series.title}")
         
         # Stage 3: Transcription
-        print(f"[3/6] Transcribing with WhisperX...")
+        print(f"[3/6] Transcribing with MLX-Whisper (Metal GPU)...")
         transcript = transcribe(wav_path)
         print(f"      → {len(transcript.segments)} segments, {len(transcript.all_words)} words")
         

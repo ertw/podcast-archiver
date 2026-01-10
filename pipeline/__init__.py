@@ -3,6 +3,7 @@
 Podcast Processing Pipeline
 
 A modular pipeline for transcribing, diarizing, and indexing podcast audio.
+Optimized for Apple Silicon with Metal GPU acceleration.
 
 Usage:
     from pipeline import process_episode
@@ -17,8 +18,8 @@ Usage:
 
 Components:
     - audio: FFmpeg normalization and metadata extraction
-    - transcription: WhisperX transcription with word-level timestamps
-    - diarization: PyAnnote speaker diarization and embedding extraction
+    - transcription: MLX-Whisper transcription with word-level timestamps (Metal GPU)
+    - diarization: PyAnnote speaker diarization and embedding extraction (MPS GPU)
     - merge: Align transcript words with speaker turns
     - speaker: Match voice embeddings to known speakers via pgvector
     - processor: Main orchestrator
@@ -71,7 +72,6 @@ from pipeline.audio import (
 
 from pipeline.transcription import (
     transcribe,
-    load_whisper_model,
     clear_model_cache as clear_whisper_cache,
 )
 
@@ -134,7 +134,6 @@ __all__ = [
     
     # Transcription functions
     "transcribe",
-    "load_whisper_model",
     "clear_whisper_cache",
     
     # Diarization functions

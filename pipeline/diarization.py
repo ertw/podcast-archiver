@@ -22,18 +22,8 @@ from pipeline.models import DiarizationResult, SpeakerTurn, SpeakerEmbedding
 _pipeline_cache: dict[str, object] = {}
 _embedding_cache: dict[str, object] = {}
 
-
-def _get_device() -> str:
-    """Determine the best available compute device."""
-    config = get_config()
-    preferred = config.device
-    
-    if preferred == "mps" and torch.backends.mps.is_available():
-        return "mps"
-    elif preferred == "cuda" and torch.cuda.is_available():
-        return "cuda"
-    else:
-        return "cpu"
+# macOS-only: Always use Metal Performance Shaders (MPS) for GPU acceleration
+DEVICE = "mps"
 
 
 def _check_hf_token() -> str:
@@ -57,24 +47,22 @@ def _check_hf_token() -> str:
     return token
 
 
-def load_diarization_pipeline(device: str | None = None) -> Pipeline:
+def load_diarization_pipeline() -> Pipeline:
     """
     Load PyAnnote speaker diarization pipeline.
     
-    Args:
-        device: Compute device. Defaults to auto-detection.
-        
+    Uses Metal Performance Shaders (MPS) for GPU acceleration on Apple Silicon.
+    
     Returns:
-        Loaded PyAnnote Pipeline.
+        Loaded PyAnnote Pipeline on MPS device.
         
     Raises:
         DiarizationError: If loading fails.
     """
     config = get_config()
-    device = device or _get_device()
     hf_token = _check_hf_token()
     
-    cache_key = f"diarize_{device}"
+    cache_key = "diarize_mps"
     
     if cache_key in _pipeline_cache:
         return _pipeline_cache[cache_key]
@@ -85,16 +73,8 @@ def load_diarization_pipeline(device: str | None = None) -> Pipeline:
             use_auth_token=hf_token,
         )
         
-        # Move to device
-        if device == "cuda":
-            pipeline = pipeline.to(torch.device("cuda"))
-        elif device == "mps":
-            # PyAnnote has limited MPS support, may need CPU fallback
-            try:
-                pipeline = pipeline.to(torch.device("mps"))
-            except Exception:
-                # Fallback to CPU if MPS fails
-                pass
+        # Move to MPS device (Metal GPU acceleration)
+        pipeline = pipeline.to(torch.device(DEVICE))
         
         _pipeline_cache[cache_key] = pipeline
         return pipeline
@@ -107,24 +87,22 @@ def load_diarization_pipeline(device: str | None = None) -> Pipeline:
         )
 
 
-def load_embedding_model(device: str | None = None) -> Inference:
+def load_embedding_model() -> Inference:
     """
     Load PyAnnote speaker embedding model.
     
-    Args:
-        device: Compute device.
-        
+    Uses Metal Performance Shaders (MPS) for GPU acceleration on Apple Silicon.
+    
     Returns:
-        PyAnnote Inference wrapper for embeddings.
+        PyAnnote Inference wrapper for embeddings on MPS device.
         
     Raises:
         DiarizationError: If loading fails.
     """
     config = get_config()
-    device = device or _get_device()
     hf_token = _check_hf_token()
     
-    cache_key = f"embed_{device}"
+    cache_key = "embed_mps"
     
     if cache_key in _embedding_cache:
         return _embedding_cache[cache_key]
@@ -135,10 +113,8 @@ def load_embedding_model(device: str | None = None) -> Inference:
             use_auth_token=hf_token,
         )
         
-        # Create inference wrapper
-        # Use CPU for MPS since embedding model may not support it
-        inference_device = device if device == "cuda" else "cpu"
-        inference = Inference(model, device=torch.device(inference_device))
+        # Create inference wrapper with MPS device (Metal GPU acceleration)
+        inference = Inference(model, device=torch.device(DEVICE))
         
         _embedding_cache[cache_key] = inference
         return inference
@@ -185,7 +161,11 @@ def extract_speaker_embedding(
     elif isinstance(embedding, np.ndarray):
         data = embedding
     elif isinstance(embedding, torch.Tensor):
-        data = embedding.cpu().numpy()
+        # Handle MPS tensors - move to CPU for numpy conversion
+        if embedding.device.type == "mps":
+            data = embedding.cpu().numpy()
+        else:
+            data = embedding.numpy()
     else:
         data = np.array(embedding)
     
@@ -204,18 +184,17 @@ def diarize(
     wav_path: Path,
     min_speakers: int | None = None,
     max_speakers: int | None = None,
-    device: str | None = None,
 ) -> DiarizationResult:
     """
     Perform speaker diarization on audio file.
     
     Identifies speaker turns and extracts voice embeddings for each speaker.
+    Uses Metal Performance Shaders (MPS) for GPU acceleration on Apple Silicon.
     
     Args:
         wav_path: Path to 16kHz mono WAV file.
         min_speakers: Minimum expected number of speakers (optional).
         max_speakers: Maximum expected number of speakers (optional).
-        device: Compute device.
         
     Returns:
         DiarizationResult with speaker turns and embeddings.
@@ -229,10 +208,8 @@ def diarize(
     if not wav_path.exists():
         raise FileNotFoundError(f"Audio file not found: {wav_path}")
     
-    device = device or _get_device()
-    
-    # Load pipeline
-    pipeline = load_diarization_pipeline(device=device)
+    # Load pipeline (always uses MPS)
+    pipeline = load_diarization_pipeline()
     
     try:
         # Run diarization
@@ -265,7 +242,7 @@ def diarize(
         
         # Extract embeddings for each speaker
         embeddings: dict[str, SpeakerEmbedding] = {}
-        embedding_model = load_embedding_model(device=device)
+        embedding_model = load_embedding_model()
         
         for speaker_label, segments in speaker_segments.items():
             # Use the longest segment for embedding (most representative)
@@ -301,8 +278,8 @@ def diarize(
         
         # Clean up memory
         gc.collect()
-        if device == "cuda" and torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        if torch.backends.mps.is_available():
+            torch.mps.empty_cache()
         
         return DiarizationResult(
             turns=turns,
@@ -326,5 +303,5 @@ def clear_model_cache() -> None:
     _embedding_cache.clear()
     gc.collect()
     
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    if torch.backends.mps.is_available():
+        torch.mps.empty_cache()

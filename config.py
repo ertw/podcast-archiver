@@ -13,10 +13,12 @@ class PipelineConfig:
     """Configuration for the podcast processing pipeline."""
     
     # Whisper model size: tiny, base, small, medium, large-v2, large-v3
-    whisper_model: str = "medium"
+    # MLX handles large models efficiently on Apple Silicon
+    whisper_model: str = "large-v3"
     
-    # Compute device: "mps" for Apple Silicon, "cuda" for NVIDIA, "cpu" for fallback
-    device: str = "mps"
+    # MLX-Whisper model repository (HuggingFace format)
+    # Automatically constructed from whisper_model if not set
+    whisper_model_repo: str | None = None
     
     # HuggingFace token for PyAnnote model access
     hf_token: str = field(default_factory=lambda: os.getenv("HF_TOKEN", ""))
@@ -32,16 +34,14 @@ class PipelineConfig:
     diarization_model: str = "pyannote/speaker-diarization-3.1"
     embedding_model: str = "pyannote/embedding"
     
-    # Batch size for WhisperX (adjust based on VRAM)
-    whisper_batch_size: int = 16
-    
-    # Compute type for WhisperX: float16, float32, int8
-    whisper_compute_type: str = "float16"
-    
     def __post_init__(self):
-        """Ensure output directory exists."""
+        """Ensure output directory exists and set default model repo."""
         self.output_wav_dir = Path(self.output_wav_dir)
         self.output_wav_dir.mkdir(parents=True, exist_ok=True)
+        
+        # Auto-construct model repo if not set
+        if self.whisper_model_repo is None:
+            self.whisper_model_repo = f"mlx-community/whisper-{self.whisper_model}-mlx"
     
     @classmethod
     def from_env(cls) -> "PipelineConfig":
@@ -49,15 +49,13 @@ class PipelineConfig:
         Create configuration from environment variables.
         
         Environment variables:
-            WHISPER_MODEL: Whisper model size
-            COMPUTE_DEVICE: mps, cuda, or cpu
+            WHISPER_MODEL: Whisper model size (tiny, base, small, medium, large-v3)
             HF_TOKEN: HuggingFace API token
             SPEAKER_THRESHOLD: Similarity threshold for speaker matching
             OUTPUT_WAV_DIR: Directory for processed audio files
         """
         return cls(
-            whisper_model=os.getenv("WHISPER_MODEL", "medium"),
-            device=os.getenv("COMPUTE_DEVICE", "mps"),
+            whisper_model=os.getenv("WHISPER_MODEL", "large-v3"),
             hf_token=os.getenv("HF_TOKEN", ""),
             speaker_similarity_threshold=float(os.getenv("SPEAKER_THRESHOLD", "0.85")),
             output_wav_dir=Path(os.getenv("OUTPUT_WAV_DIR", "./processed_audio")),

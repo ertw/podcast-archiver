@@ -16,8 +16,6 @@ dependencies = [
     "python-multipart>=0.0.21",
     "sqlalchemy>=2.0.45",
     "uvicorn>=0.40.0",
-    "whisperx",
+    "mlx>=0.22.0",
+    "mlx-whisper>=0.4.0",
 ]
-
-[tool.uv.sources]
-whisperx = { git = "https://github.com/m-bain/whisperx.git" }
