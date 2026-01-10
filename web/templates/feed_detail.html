@@ -1,0 +1,52 @@
+{% extends "base.html" %}
+
+{% block title %}{{ feed.title }} - Podcast Archiver{% endblock %}
+
+{% block content %}
+<div style="display: flex; gap: 2rem; margin-bottom: 2rem; align-items: flex-start;">
+    {% if feed.image_cached_path %}
+    <img 
+        src="/media/{{ feed.image_cached_path }}" 
+        alt="{{ feed.title }}"
+        style="width: 200px; height: 200px; border-radius: 8px; object-fit: cover; flex-shrink: 0;"
+    >
+    {% endif %}
+    <div style="flex: 1;">
+        <h2>{{ feed.title }}</h2>
+        {% if feed.author %}
+        <p style="color: var(--text-secondary); margin-bottom: 0.5rem;">by {{ feed.author }}</p>
+        {% endif %}
+        {% if feed.description %}
+        <p style="color: var(--text-secondary); margin-bottom: 1rem;">{{ feed.description }}</p>
+        {% endif %}
+        {% if feed.last_fetched %}
+        <p style="font-size: 0.9rem; color: var(--text-secondary);">
+            Last fetched: {{ feed.last_fetched.strftime('%Y-%m-%d %H:%M') }}
+        </p>
+        {% endif %}
+        <div style="margin-top: 1rem; display: flex; gap: 0.5rem;">
+            <form method="POST" action="/feeds/{{ feed.id }}/refresh" style="display: inline;">
+                <button type="submit" class="save-button">Refresh Feed</button>
+            </form>
+        </div>
+    </div>
+</div>
+
+<h3>Episodes ({{ total_count }})</h3>
+
+<div id="episodes-list">
+    {% include "episode_row.html" %}
+</div>
+
+{% if total_pages > 1 %}
+<div style="margin-top: 2rem; display: flex; gap: 1rem; justify-content: center; align-items: center;">
+    {% if page > 1 %}
+    <a href="/feeds/{{ feed.id }}?page={{ page - 1 }}" class="save-button" style="text-decoration: none; display: inline-block;">Previous</a>
+    {% endif %}
+    <span style="color: var(--text-secondary);">Page {{ page }} of {{ total_pages }}</span>
+    {% if page < total_pages %}
+    <a href="/feeds/{{ feed.id }}?page={{ page + 1 }}" class="save-button" style="text-decoration: none; display: inline-block;">Next</a>
+    {% endif %}
+</div>
+{% endif %}
+{% endblock %}

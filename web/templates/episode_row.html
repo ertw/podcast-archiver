@@ -1,0 +1,74 @@
+{% for episode in episodes %}
+<div class="segment-card" style="margin-bottom: 1rem;">
+    <div style="display: flex; gap: 1.5rem; align-items: flex-start;">
+        {% if episode.image_cached_path %}
+        <img 
+            src="/media/{{ episode.image_cached_path }}" 
+            alt="{{ episode.title }}"
+            style="width: 100px; height: 100px; border-radius: 4px; object-fit: cover; flex-shrink: 0;"
+        >
+        {% endif %}
+        <div style="flex: 1;">
+            <h4 style="margin-bottom: 0.5rem;">{{ episode.title }}</h4>
+            {% if episode.description %}
+            <p style="color: var(--text-secondary); font-size: 0.9rem; margin-bottom: 0.5rem;">
+                {{ episode.description[:200] }}{% if episode.description|length > 200 %}...{% endif %}
+            </p>
+            {% endif %}
+            <div style="display: flex; gap: 1rem; align-items: center; flex-wrap: wrap; font-size: 0.85rem; color: var(--text-secondary);">
+                {% if episode.pub_date %}
+                <span>{{ episode.pub_date.strftime('%Y-%m-%d') }}</span>
+                {% endif %}
+                {% if episode.duration_seconds %}
+                <span>
+                    {% set hours = episode.duration_seconds // 3600 %}
+                    {% set minutes = (episode.duration_seconds % 3600) // 60 %}
+                    {% set seconds = episode.duration_seconds % 60 %}
+                    {% if hours > 0 %}{{ hours }}h {% endif %}{{ minutes }}m {{ seconds }}s
+                </span>
+                {% endif %}
+            </div>
+            
+            {% set job = episode.transcription_jobs|sort(attribute='created_at', reverse=true)|first if episode.transcription_jobs else none %}
+            
+            <div style="margin-top: 1rem; display: flex; gap: 1rem; align-items: center;">
+                {% if not job %}
+                <span class="status-badge" style="background-color: rgba(128, 128, 128, 0.2); color: #808080; border: 1px solid #808080;">
+                    Not transcribed
+                </span>
+                <form method="POST" action="/episodes/{{ episode.id }}/transcribe" style="display: inline;">
+                    <button type="submit" class="save-button" style="padding: 0.5rem 1rem; font-size: 0.9rem;">Transcribe</button>
+                </form>
+                {% elif job.status == 'pending' %}
+                <span class="status-badge" style="background-color: rgba(255, 152, 0, 0.2); color: var(--unverified); border: 1px solid var(--unverified);">
+                    Queued
+                </span>
+                {% elif job.status == 'in_progress' %}
+                <span class="status-badge" style="background-color: rgba(74, 158, 255, 0.2); color: var(--accent); border: 1px solid var(--accent);">
+                    Transcribing...
+                    {% if job.started_at %}
+                    {% set now_naive = request.state.now.replace(tzinfo=None) %}
+                    {% set started_naive = job.started_at.replace(tzinfo=None) if job.started_at.tzinfo else job.started_at %}
+                    {% set elapsed = (now_naive - started_naive).total_seconds() %}
+                    {% set minutes = (elapsed // 60)|int %}
+                    {% set seconds = (elapsed % 60)|int %}
+                    ({{ minutes }}:{{ '%02d'|format(seconds) }})
+                    {% endif %}
+                </span>
+                {% elif job.status == 'completed' %}
+                <span class="status-badge verified">
+                    ✓ Completed
+                </span>
+                {% elif job.status == 'failed' %}
+                <span class="status-badge" style="background-color: rgba(211, 47, 47, 0.2); color: #d32f2f; border: 1px solid #d32f2f;">
+                    ✗ Error
+                </span>
+                {% if job.error_message %}
+                <span style="font-size: 0.85rem; color: #d32f2f;">{{ job.error_message[:100] }}</span>
+                {% endif %}
+                {% endif %}
+            </div>
+        </div>
+    </div>
+</div>
+{% endfor %}

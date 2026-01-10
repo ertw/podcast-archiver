@@ -1,0 +1,68 @@
+{% extends "base.html" %}
+
+{% block title %}Feeds - Podcast Archiver{% endblock %}
+
+{% block content %}
+<h2>RSS Feeds</h2>
+
+<div style="margin-bottom: 2rem;">
+    <form method="POST" action="/feeds" style="display: flex; gap: 1rem; align-items: center;">
+        <input 
+            type="url" 
+            name="rss_url" 
+            placeholder="Enter RSS feed URL" 
+            required
+            style="flex: 1; padding: 0.75rem; background-color: var(--bg-tertiary); border: 1px solid var(--border); border-radius: 4px; color: var(--text-primary); font-family: var(--font-mono);"
+        >
+        <button type="submit" class="save-button">Add Feed</button>
+    </form>
+</div>
+
+<div class="speakers-grid">
+    {% for feed in feeds %}
+    <div class="speaker-card">
+        <div style="text-align: center; margin-bottom: 1rem;">
+            {% if feed.image_cached_path %}
+            <img 
+                src="/media/{{ feed.image_cached_path }}" 
+                alt="{{ feed.title }}"
+                style="max-width: 200px; max-height: 200px; border-radius: 8px; object-fit: cover;"
+            >
+            {% else %}
+            <div style="width: 200px; height: 200px; background-color: var(--bg-tertiary); border-radius: 8px; display: inline-flex; align-items: center; justify-content: center; color: var(--text-secondary);">
+                No Image
+            </div>
+            {% endif %}
+        </div>
+        <div class="speaker-header">
+            <h3>
+                <a href="/feeds/{{ feed.id }}">{{ feed.title }}</a>
+            </h3>
+        </div>
+        <div class="speaker-meta">
+            {% if feed.author %}
+            <div style="margin-bottom: 0.5rem;">by {{ feed.author }}</div>
+            {% endif %}
+            {% if feed.last_fetched %}
+            <div style="font-size: 0.85rem; color: var(--text-secondary);">
+                Last fetched: {{ feed.last_fetched.strftime('%Y-%m-%d %H:%M') }}
+            </div>
+            {% endif %}
+        </div>
+        <div style="margin-top: 1rem; display: flex; gap: 0.5rem;">
+            <form method="POST" action="/feeds/{{ feed.id }}/refresh" style="display: inline;">
+                <button type="submit" class="save-button" style="padding: 0.5rem 1rem; font-size: 0.9rem;">Refresh</button>
+            </form>
+            <form method="POST" action="/feeds/{{ feed.id }}/delete" style="display: inline;" 
+                  onsubmit="return confirm('Delete this feed and all its episodes?');">
+                <button type="submit" style="padding: 0.5rem 1rem; font-size: 0.9rem; background-color: #d32f2f; color: white; border: none; border-radius: 4px; cursor: pointer;">Delete</button>
+            </form>
+        </div>
+    </div>
+    {% endfor %}
+    
+    {% if not feeds %}
+    <p class="empty-state">No feeds found. Add an RSS feed to get started!</p>
+    {% endif %}
+</div>
+{% endblock %}

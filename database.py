@@ -35,8 +35,14 @@ class Series(Base):
     author: Mapped[Optional[str]] = mapped_column(String)
     rss_url: Mapped[Optional[str]] = mapped_column(String, unique=True)
     
+    # RSS metadata fields
+    image_url: Mapped[Optional[str]] = mapped_column(String)
+    image_cached_path: Mapped[Optional[str]] = mapped_column(String)
+    last_fetched: Mapped[Optional[datetime]] = mapped_column()
+    
     # Relationships
     episodes: Mapped[List["Episode"]] = relationship(back_populates="series", cascade="all, delete-orphan")
+    feed_episodes: Mapped[List["FeedEpisode"]] = relationship(back_populates="series", cascade="all, delete-orphan")
 
 class Episode(Base):
     """
@@ -113,3 +119,51 @@ class Segment(Base):
     # Relationships
     episode: Mapped["Episode"] = relationship(back_populates="segments")
     speaker: Mapped["Speaker"] = relationship(back_populates="segments")
+
+
+class FeedEpisode(Base):
+    """
+    Episodes discovered from RSS feeds (may not be transcribed yet).
+    """
+    __tablename__ = "feed_episodes"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    series_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("series.id"))
+    
+    guid: Mapped[str] = mapped_column(String, index=True)  # Unique episode identifier from RSS
+    title: Mapped[str] = mapped_column(String)
+    description: Mapped[Optional[str]] = mapped_column(Text)
+    audio_url: Mapped[str] = mapped_column(String)  # Enclosure URL
+    image_url: Mapped[Optional[str]] = mapped_column(String)
+    image_cached_path: Mapped[Optional[str]] = mapped_column(String)
+    duration_seconds: Mapped[Optional[int]] = mapped_column(Integer)
+    pub_date: Mapped[Optional[datetime]] = mapped_column()
+    
+    # Link to Episode after transcription
+    episode_id: Mapped[Optional[uuid.UUID]] = mapped_column(ForeignKey("episodes.id"))
+    
+    # Relationships
+    series: Mapped["Series"] = relationship(back_populates="feed_episodes")
+    episode: Mapped[Optional["Episode"]] = relationship("Episode")
+    transcription_jobs: Mapped[List["TranscriptionJob"]] = relationship(back_populates="feed_episode", cascade="all, delete-orphan")
+
+
+class TranscriptionJob(Base):
+    """
+    Queue for transcription jobs with priority ordering.
+    """
+    __tablename__ = "transcription_jobs"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    feed_episode_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("feed_episodes.id"))
+    
+    status: Mapped[str] = mapped_column(String, index=True)  # pending, in_progress, completed, failed
+    priority: Mapped[int] = mapped_column(Integer, default=1000, index=True)  # Lower = higher priority
+    error_message: Mapped[Optional[str]] = mapped_column(Text)
+    
+    created_at: Mapped[datetime] = mapped_column(default=datetime.utcnow)
+    started_at: Mapped[Optional[datetime]] = mapped_column()
+    completed_at: Mapped[Optional[datetime]] = mapped_column()
+    
+    # Relationships
+    feed_episode: Mapped["FeedEpisode"] = relationship(back_populates="transcription_jobs")
