@@ -1,0 +1,111 @@
+{% set has_in_progress = jobs|selectattr('status', 'equalto', 'in_progress')|list|length > 0 %}
+
+{% if has_in_progress %}
+<div id="queue-status" 
+     hx-get="/queue/status" 
+     hx-trigger="every 5s" 
+     hx-swap="outerHTML">
+{% else %}
+<div id="queue-status">
+{% endif %}
+
+<table style="width: 100%; border-collapse: collapse; background-color: var(--bg-secondary); border-radius: 8px; overflow: hidden;">
+    <thead>
+        <tr style="background-color: var(--bg-tertiary);">
+            <th style="padding: 1rem; text-align: left; border-bottom: 1px solid var(--border);">Position</th>
+            <th style="padding: 1rem; text-align: left; border-bottom: 1px solid var(--border);">Episode</th>
+            <th style="padding: 1rem; text-align: left; border-bottom: 1px solid var(--border);">Series</th>
+            <th style="padding: 1rem; text-align: left; border-bottom: 1px solid var(--border);">Status</th>
+            <th style="padding: 1rem; text-align: left; border-bottom: 1px solid var(--border);">Elapsed</th>
+            <th style="padding: 1rem; text-align: left; border-bottom: 1px solid var(--border);">Created</th>
+        </tr>
+    </thead>
+    <tbody>
+        {% for job in jobs %}
+        {% set episode = job.feed_episode %}
+        {% set series = episode.series if episode else none %}
+        <tr style="border-bottom: 1px solid var(--border);">
+            <td style="padding: 1rem;">
+                {% if job.status == 'pending' %}
+                #{{ job_positions.get(job.id, '-') }}
+                {% else %}
+                -
+                {% endif %}
+            </td>
+            <td style="padding: 1rem;">
+                {% if episode %}
+                <a href="/feeds/{{ series.id if series else '' }}" style="color: var(--accent); text-decoration: none;">
+                    {{ episode.title }}
+                </a>
+                {% else %}
+                <span style="color: var(--text-secondary);">Unknown</span>
+                {% endif %}
+            </td>
+            <td style="padding: 1rem;">
+                {% if series %}
+                {{ series.title }}
+                {% else %}
+                <span style="color: var(--text-secondary);">-</span>
+                {% endif %}
+            </td>
+            <td style="padding: 1rem;">
+                {% if job.status == 'pending' %}
+                <span class="status-badge" style="background-color: rgba(255, 152, 0, 0.2); color: var(--unverified); border: 1px solid var(--unverified);">
+                    Pending
+                </span>
+                {% elif job.status == 'in_progress' %}
+                <span class="status-badge" style="background-color: rgba(74, 158, 255, 0.2); color: var(--accent); border: 1px solid var(--accent);">
+                    In Progress
+                </span>
+                {% elif job.status == 'completed' %}
+                <span class="status-badge verified">
+                    ✓ Completed
+                </span>
+                {% elif job.status == 'failed' %}
+                <span class="status-badge" style="background-color: rgba(211, 47, 47, 0.2); color: #d32f2f; border: 1px solid #d32f2f;">
+                    ✗ Failed
+                </span>
+                {% endif %}
+            </td>
+            <td style="padding: 1rem; font-family: var(--font-mono);">
+                {% if job.status == 'in_progress' and job.started_at %}
+                {% set now_naive = request.state.now.replace(tzinfo=None) %}
+                {% set started_naive = job.started_at.replace(tzinfo=None) if job.started_at.tzinfo else job.started_at %}
+                {% set elapsed = (now_naive - started_naive).total_seconds() %}
+                {% set minutes = (elapsed // 60)|int %}
+                {% set seconds = (elapsed % 60)|int %}
+                {{ minutes }}:{{ '%02d'|format(seconds) }}
+                {% elif job.status == 'completed' and job.started_at and job.completed_at %}
+                {% set started_naive = job.started_at.replace(tzinfo=None) if job.started_at.tzinfo else job.started_at %}
+                {% set completed_naive = job.completed_at.replace(tzinfo=None) if job.completed_at.tzinfo else job.completed_at %}
+                {% set elapsed = (completed_naive - started_naive).total_seconds() %}
+                {% set minutes = (elapsed // 60)|int %}
+                {% set seconds = (elapsed % 60)|int %}
+                {{ minutes }}:{{ '%02d'|format(seconds) }}
+                {% else %}
+                -
+                {% endif %}
+            </td>
+            <td style="padding: 1rem; font-size: 0.9rem; color: var(--text-secondary);">
+                {{ job.created_at.strftime('%Y-%m-%d %H:%M') }}
+            </td>
+        </tr>
+        {% if job.status == 'failed' and job.error_message %}
+        <tr>
+            <td colspan="6" style="padding: 0.5rem 1rem; font-size: 0.85rem; color: #d32f2f; background-color: rgba(211, 47, 47, 0.1);">
+                Error: {{ job.error_message }}
+            </td>
+        </tr>
+        {% endif %}
+        {% endfor %}
+        
+        {% if not jobs %}
+        <tr>
+            <td colspan="6" style="padding: 2rem; text-align: center; color: var(--text-secondary);">
+                No jobs in queue
+            </td>
+        </tr>
+        {% endif %}
+    </tbody>
+</table>
+</div>

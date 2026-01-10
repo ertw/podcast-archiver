@@ -742,7 +742,7 @@ def queue_status(request: Request, db: Session = Depends(get_db)):
         job_positions[job.id] = idx
     
     return templates.TemplateResponse(
-        "queue.html",
+        "queue_status.html",
         {
             "request": request,
             "jobs": jobs,
