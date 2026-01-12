@@ -11,9 +11,10 @@ import httpx
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from database import TranscriptionJob, FeedEpisode, Episode
-from pipeline.processor import process_episode
+from database import TranscriptionJob, FeedEpisode, Episode, Pipeline
+from pipeline.processor import run_pipeline, get_or_create_episode, normalize_audio, get_or_create_series
 from pipeline.exceptions import PipelineError
+from pipeline.audio import get_file_hash
 
 
 class WorkerError(PipelineError):
@@ -90,15 +91,34 @@ def process_next_job(session: Session) -> TranscriptionJob | None:
         
         print(f"Downloaded {temp_file.stat().st_size / 1024 / 1024:.1f} MB")
         
-        # Process the episode
-        # Use the series_id from feed_episode to ensure correct series association
-        episode = process_episode(
+        # Load pipeline from job
+        pipeline = session.get(Pipeline, job.pipeline_id)
+        if pipeline is None:
+            raise WorkerError(f"Pipeline {job.pipeline_id} not found", details=str(job.id))
+        
+        # Normalize audio and get metadata
+        from pipeline.models import AudioMetadata
+        wav_path, metadata, source_hash = normalize_audio(temp_file)
+        
+        # Get or create series
+        series = get_or_create_series(session, metadata, feed_episode.series_id)
+        
+        # Get or create episode
+        episode = get_or_create_episode(
+            session,
+            feed_episode,
+            wav_path,
+            metadata,
+            source_hash,
+            series.id,
+        )
+        
+        # Execute pipeline
+        run = run_pipeline(
             audio_path=temp_file,
-            series_id=feed_episode.series_id,
+            pipeline=pipeline,
+            episode=episode,
             session=session,
-            skip_diarization=False,
-            consolidate_segments=True,
-            force_reprocess=False,
         )
         
         # Link the feed episode to the processed episode

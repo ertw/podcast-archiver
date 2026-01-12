@@ -3,6 +3,8 @@
 Central configuration for the podcast processing pipeline.
 Settings are loaded from environment variables with sensible defaults.
 """
+import hashlib
+import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -78,3 +80,37 @@ def set_config(config: PipelineConfig) -> None:
     """Override the global pipeline configuration."""
     global _config
     _config = config
+
+
+def compute_pipeline_hash(
+    whisper_model: str,
+    diarization_model: str,
+    embedding_model: str,
+    speaker_similarity_threshold: float,
+    consolidate_segments: bool,
+) -> str:
+    """
+    Compute deterministic SHA-256 hash of pipeline configuration.
+    
+    Used to identify identical pipelines and enable idempotent creation.
+    
+    Args:
+        whisper_model: Whisper model identifier.
+        diarization_model: Diarization model identifier.
+        embedding_model: Embedding model identifier.
+        speaker_similarity_threshold: Similarity threshold (0.0-1.0).
+        consolidate_segments: Whether to consolidate consecutive segments.
+        
+    Returns:
+        16-character hexadecimal hash string.
+    """
+    config = {
+        "whisper_model": whisper_model,
+        "diarization_model": diarization_model,
+        "embedding_model": embedding_model,
+        "speaker_similarity_threshold": round(speaker_similarity_threshold, 4),
+        "consolidate_segments": consolidate_segments,
+    }
+    # Deterministic JSON serialization
+    canonical = json.dumps(config, sort_keys=True, separators=(',', ':'))
+    return hashlib.sha256(canonical.encode()).hexdigest()[:16]

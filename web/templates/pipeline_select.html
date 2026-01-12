@@ -1,0 +1,7 @@
+<select name="pipeline_id" id="pipeline-select" style="padding: 0.5rem; margin-right: 1rem;">
+    {% for pipeline in pipelines %}
+    <option value="{{ pipeline.id }}" {% if pipeline.name == "Default" %}selected{% endif %}>
+        {{ pipeline.name }}
+    </option>
+    {% endfor %}
+</select>

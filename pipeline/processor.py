@@ -4,6 +4,7 @@ Main pipeline orchestrator.
 Coordinates all processing stages from raw audio to database persistence.
 """
 import time
+from datetime import datetime
 from pathlib import Path
 from uuid import UUID
 
@@ -11,7 +12,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from config import get_config
-from database import Episode, Series, Segment, Speaker, engine
+from database import Episode, Series, Segment, Speaker, Pipeline, PipelineRun, FeedEpisode, engine
+from pipeline.definitions import get_default_pipeline
 from pipeline.audio import normalize_audio, validate_audio_file, get_file_hash
 from pipeline.transcription import transcribe, clear_model_cache as clear_whisper_cache
 from pipeline.diarization import diarize, clear_model_cache as clear_diarize_cache
@@ -83,6 +85,215 @@ def get_or_create_series(
     
     print(f"Created new series: {series_title}")
     return new_series
+
+
+def get_or_create_episode(
+    session: Session,
+    feed_episode: FeedEpisode,
+    wav_path: Path,
+    metadata: AudioMetadata,
+    source_hash: str,
+    series_id: UUID,
+) -> Episode:
+    """
+    Get existing episode or create new one from feed episode and audio.
+    
+    Args:
+        session: SQLAlchemy session.
+        feed_episode: FeedEpisode that triggered this processing.
+        wav_path: Path to normalized WAV file.
+        metadata: Audio metadata.
+        source_hash: Content hash of source audio file.
+        series_id: Series ID to assign.
+        
+    Returns:
+        Episode object (existing or newly created).
+    """
+    # Check if episode already exists for this feed_episode
+    if feed_episode.episode_id:
+        episode = session.get(Episode, feed_episode.episode_id)
+        if episode:
+            return episode
+    
+    # Check by source hash
+    if source_hash:
+        existing = session.scalar(
+            select(Episode).where(Episode.source_hash == source_hash)
+        )
+        if existing:
+            # Link feed_episode to existing episode
+            feed_episode.episode_id = existing.id
+            return existing
+    
+    # Create new episode
+    episode = Episode(
+        series_id=series_id,
+        title=metadata.get_episode_title() or feed_episode.title,
+        publish_date=metadata.date or feed_episode.pub_date,
+        file_path=str(wav_path),
+        duration_seconds=metadata.duration_seconds or feed_episode.duration_seconds,
+        source_hash=source_hash,
+    )
+    session.add(episode)
+    session.flush()
+    return episode
+
+
+def run_pipeline(
+    audio_path: Path | str,
+    pipeline: Pipeline,
+    episode: Episode,
+    session: Session,
+) -> PipelineRun:
+    """
+    Execute a pipeline on an episode.
+    
+    Creates a PipelineRun record and produces Segments attached to that run.
+    Uses configuration from the Pipeline object for model selection and parameters.
+    
+    Args:
+        audio_path: Path to input audio file (MP3, M4A, etc.)
+        pipeline: Pipeline configuration to use.
+        episode: Episode to process (must already exist in database).
+        session: SQLAlchemy session.
+        
+    Returns:
+        PipelineRun object with status, metrics, and attached segments.
+        
+    Raises:
+        PipelineError: If any processing stage fails.
+        FileNotFoundError: If audio file doesn't exist.
+    """
+    audio_path = Path(audio_path)
+    start_time = time.time()
+    
+    # Validate input
+    if not audio_path.exists():
+        raise FileNotFoundError(f"Audio file not found: {audio_path}")
+    
+    if not validate_audio_file(audio_path):
+        raise AudioProcessingError(
+            f"Invalid or unsupported audio file",
+            file_path=audio_path
+        )
+    
+    # Create run record
+    run = PipelineRun(
+        episode_id=episode.id,
+        pipeline_id=pipeline.id,
+        status="running",
+    )
+    session.add(run)
+    session.flush()
+    
+    try:
+        # Stage 1: Audio Normalization
+        print(f"[1/6] Normalizing audio: {audio_path.name}")
+        wav_path, metadata, source_hash = normalize_audio(audio_path)
+        print(f"      → Converted to WAV: {wav_path}")
+        
+        # Stage 2: Transcription
+        print(f"[2/6] Transcribing with {pipeline.whisper_model}...")
+        transcript = transcribe(wav_path)
+        print(f"      → {len(transcript.segments)} segments, {len(transcript.all_words)} words")
+        
+        # Stage 3: Diarization
+        print(f"[3/6] Diarizing with {pipeline.diarization_model}...")
+        try:
+            diarization_result = diarize(wav_path)
+            print(f"      → {diarization_result.num_speakers} speakers detected")
+        except DiarizationError as e:
+            print(f"      → Diarization failed: {e}")
+            print(f"      → Continuing without speaker separation")
+            diarization_result = None
+        
+        # Stage 4: Merge transcript with speakers
+        print(f"[4/6] Merging transcript with speaker labels...")
+        
+        if diarization_result and diarization_result.turns:
+            merged_segments = merge_transcript_with_speakers(
+                transcript,
+                diarization_result,
+            )
+            
+            if pipeline.consolidate_segments:
+                merged_segments = merge_consecutive_same_speaker(merged_segments)
+            
+            print(f"      → {len(merged_segments)} merged segments")
+            
+            # Get speaker mapping using pipeline's embedding model
+            speaker_mapping = get_speaker_mapping(
+                session,
+                diarization_result.embeddings,
+                embedding_model=pipeline.embedding_model,
+                threshold=pipeline.speaker_similarity_threshold,
+            )
+        else:
+            # No diarization - treat as single speaker
+            unknown_speaker = get_or_create_unknown_speaker(session, pipeline.embedding_model)
+            
+            # Create segments from transcript
+            merged_segments = []
+            for seg in transcript.segments:
+                from pipeline.models import MergedSegment
+                merged_segments.append(MergedSegment(
+                    text=seg.text,
+                    start=seg.start,
+                    end=seg.end,
+                    speaker_label="UNKNOWN",
+                    words=seg.words,
+                ))
+            
+            speaker_mapping = {"UNKNOWN": unknown_speaker}
+            print(f"      → {len(merged_segments)} segments (single speaker mode)")
+        
+        # Stage 5: Persist segments to database
+        print(f"[5/6] Saving segments to database...")
+        
+        # Get unique speakers for metrics
+        unique_speakers = set(speaker_mapping.values())
+        
+        # Create segments attached to run
+        segments = []
+        for seg in merged_segments:
+            speaker = speaker_mapping.get(seg.speaker_label)
+            
+            segment = Segment(
+                pipeline_run_id=run.id,
+                episode_id=episode.id,
+                speaker_id=speaker.id if speaker else None,
+                start_time=seg.start,
+                end_time=seg.end,
+                text=seg.text,
+            )
+            segments.append(segment)
+        
+        session.add_all(segments)
+        session.flush()
+        
+        # Update run status and metrics
+        run.status = "completed"
+        run.completed_at = datetime.utcnow()
+        run.processing_time_seconds = time.time() - start_time
+        run.num_segments = len(merged_segments)
+        run.num_speakers = len(unique_speakers)
+        
+        print(f"[6/6] Pipeline run completed")
+        print(f"✅ Completed in {run.processing_time_seconds:.1f}s")
+        print(f"   Episode: {episode.title}")
+        print(f"   Segments: {run.num_segments}")
+        print(f"   Speakers: {run.num_speakers}")
+        
+        return run
+        
+    except Exception as e:
+        # Update run status to failed
+        run.status = "failed"
+        run.error_message = str(e)
+        run.completed_at = datetime.utcnow()
+        run.processing_time_seconds = time.time() - start_time
+        session.flush()
+        raise
 
 
 def process_episode(
@@ -193,13 +404,16 @@ def process_episode(
             print(f"      → {len(merged_segments)} merged segments")
             
             # Get speaker mapping
+            config = get_config()
             speaker_mapping = get_speaker_mapping(
                 session,
                 diarization_result.embeddings,
+                embedding_model=config.embedding_model,
             )
         else:
             # No diarization - treat as single speaker
-            unknown_speaker = get_or_create_unknown_speaker(session)
+            config = get_config()
+            unknown_speaker = get_or_create_unknown_speaker(session, embedding_model=config.embedding_model)
             
             # Create segments from transcript
             merged_segments = []
@@ -226,17 +440,34 @@ def process_episode(
             publish_date=metadata.date,
             file_path=str(wav_path),
             duration_seconds=metadata.duration_seconds,
-            is_processed=True,
             source_hash=source_hash,  # For deduplication
         )
         session.add(episode)
         session.flush()  # Get episode ID
         
-        # Create Segments
+        # Get default pipeline for legacy process_episode()
+        default_pipeline = get_default_pipeline(session)
+        
+        # Create PipelineRun
+        run = PipelineRun(
+            episode_id=episode.id,
+            pipeline_id=default_pipeline.id,
+            status="completed",
+            started_at=datetime.fromtimestamp(start_time),
+            completed_at=datetime.utcnow(),
+            processing_time_seconds=time.time() - start_time,
+            num_segments=len(merged_segments),
+            num_speakers=len(set(speaker_mapping.values())),
+        )
+        session.add(run)
+        session.flush()
+        
+        # Create Segments attached to run
         for seg in merged_segments:
             speaker = speaker_mapping.get(seg.speaker_label)
             
             segment = Segment(
+                pipeline_run_id=run.id,
                 episode_id=episode.id,
                 speaker_id=speaker.id if speaker else None,
                 start_time=seg.start,

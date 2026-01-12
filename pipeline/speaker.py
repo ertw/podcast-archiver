@@ -38,10 +38,11 @@ def _validate_embedding(embedding: list[float]) -> None:
 def find_similar_speaker(
     session: Session,
     embedding: list[float],
+    embedding_model: str,
     threshold: float | None = None,
 ) -> tuple[Speaker | None, float]:
     """
-    Find the most similar speaker in the database.
+    Find the most similar speaker in the database, scoped by embedding model.
     
     Uses pgvector's cosine distance operator (<=>).
     Cosine similarity = 1 - cosine distance.
@@ -49,6 +50,7 @@ def find_similar_speaker(
     Args:
         session: SQLAlchemy session.
         embedding: 512-dimensional voice embedding.
+        embedding_model: Model identifier that created this embedding (for compatibility).
         threshold: Minimum similarity threshold. Defaults to config.
         
     Returns:
@@ -70,6 +72,7 @@ def find_similar_speaker(
         max_distance = 1.0 - threshold
         
         # Raw SQL for the vector query (SQLAlchemy ORM integration with pgvector)
+        # Filter by embedding_model to ensure compatibility
         query = text("""
             SELECT 
                 id,
@@ -79,6 +82,7 @@ def find_similar_speaker(
                 1 - (embedding <=> :query_embedding) AS similarity
             FROM speakers
             WHERE embedding IS NOT NULL
+              AND embedding_model = :embedding_model
               AND (embedding <=> :query_embedding) <= :max_distance
             ORDER BY embedding <=> :query_embedding
             LIMIT 1
@@ -88,6 +92,7 @@ def find_similar_speaker(
             query,
             {
                 "query_embedding": str(embedding),
+                "embedding_model": embedding_model,
                 "max_distance": max_distance,
             }
         ).fetchone()
@@ -111,6 +116,7 @@ def find_similar_speaker(
 def match_or_create_speaker(
     session: Session,
     embedding: list[float],
+    embedding_model: str,
     threshold: float | None = None,
     label_hint: str | None = None,
 ) -> tuple[Speaker, bool]:
@@ -120,6 +126,7 @@ def match_or_create_speaker(
     Args:
         session: SQLAlchemy session.
         embedding: 512-dimensional voice embedding.
+        embedding_model: Model identifier that created this embedding.
         threshold: Similarity threshold. Defaults to config (0.85).
         label_hint: Optional hint for naming new speakers (e.g., "SPEAKER_00").
         
@@ -135,6 +142,7 @@ def match_or_create_speaker(
     existing_speaker, similarity = find_similar_speaker(
         session,
         embedding,
+        embedding_model=embedding_model,
         threshold=threshold,
     )
     
@@ -153,6 +161,7 @@ def match_or_create_speaker(
     new_speaker = Speaker(
         name=name,
         embedding=embedding,
+        embedding_model=embedding_model,
         is_verified=False,
     )
     
@@ -165,6 +174,7 @@ def match_or_create_speaker(
 def get_speaker_mapping(
     session: Session,
     speaker_embeddings: dict[str, SpeakerEmbedding],
+    embedding_model: str,
     threshold: float | None = None,
 ) -> dict[str, Speaker]:
     """
@@ -176,6 +186,7 @@ def get_speaker_mapping(
     Args:
         session: SQLAlchemy session.
         speaker_embeddings: Dict mapping speaker labels to embeddings.
+        embedding_model: Model identifier that created these embeddings.
         threshold: Similarity threshold.
         
     Returns:
@@ -189,6 +200,7 @@ def get_speaker_mapping(
             speaker, is_new = match_or_create_speaker(
                 session,
                 speaker_emb.embedding,
+                embedding_model=embedding_model,
                 threshold=threshold,
                 label_hint=label,
             )
@@ -204,7 +216,7 @@ def get_speaker_mapping(
             print(f"      ⚠️  Speaker matching failed for {label}: {e}")
             print(f"         Falling back to Unknown Speaker")
             # Try to find or create "Unknown Speaker" as fallback
-            fallback = get_or_create_unknown_speaker(session)
+            fallback = get_or_create_unknown_speaker(session, embedding_model)
             mapping[label] = fallback
     
     if not speaker_embeddings:
@@ -213,7 +225,7 @@ def get_speaker_mapping(
     return mapping
 
 
-def get_or_create_unknown_speaker(session: Session) -> Speaker:
+def get_or_create_unknown_speaker(session: Session, embedding_model: str | None = None) -> Speaker:
     """
     Get the default "Unknown Speaker" placeholder.
     
@@ -222,17 +234,27 @@ def get_or_create_unknown_speaker(session: Session) -> Speaker:
     
     Args:
         session: SQLAlchemy session.
+        embedding_model: Optional embedding model identifier. If None, uses config default.
         
     Returns:
         The Unknown Speaker record.
     """
-    stmt = select(Speaker).where(Speaker.name == "Unknown Speaker")
+    if embedding_model is None:
+        from config import get_config
+        embedding_model = get_config().embedding_model
+    
+    # Try to find existing Unknown Speaker with matching embedding_model
+    stmt = select(Speaker).where(
+        Speaker.name == "Unknown Speaker",
+        Speaker.embedding_model == embedding_model
+    )
     speaker = session.execute(stmt).scalars().first()
     
     if speaker is None:
         # Create if doesn't exist
         speaker = Speaker(
             name="Unknown Speaker",
+            embedding_model=embedding_model,
             is_verified=True,  # System placeholder
             embedding=None,
         )

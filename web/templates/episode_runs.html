@@ -1,0 +1,60 @@
+{% extends "base.html" %}
+
+{% block title %}{{ episode.title }} - Runs - Podcast Archiver{% endblock %}
+
+{% block content %}
+<h2>{{ episode.title }}</h2>
+
+<div style="margin-bottom: 1rem;">
+    <a href="/feeds/{{ episode.series_id }}" class="save-button" style="text-decoration: none; display: inline-block;">Back to Feed</a>
+</div>
+
+<h3>Pipeline Runs</h3>
+
+{% if runs_by_pipeline %}
+<div style="display: flex; flex-direction: column; gap: 1rem;">
+    {% for pipeline_id, runs in runs_by_pipeline.items() %}
+    {% set pipeline = pipelines[pipeline_id] %}
+    <div class="segment-card">
+        <details>
+            <summary style="cursor: pointer; font-weight: bold; padding: 0.5rem;">
+                {{ pipeline.name }} ({{ runs|length }} run{{ "s" if runs|length != 1 else "" }})
+            </summary>
+            <div style="margin-top: 1rem; padding-left: 1rem;">
+                {% for run in runs %}
+                <div style="padding: 0.75rem; margin-bottom: 0.5rem; border-left: 3px solid var(--accent); background: rgba(74, 158, 255, 0.05);">
+                    <div style="display: flex; justify-content: space-between; align-items: start; margin-bottom: 0.5rem;">
+                        <div>
+                            <strong>Run #{{ loop.revindex }}</strong>
+                            <span class="status-badge {% if run.status == 'completed' %}verified{% elif run.status == 'failed' %}" style="background-color: rgba(211, 47, 47, 0.2); color: #d32f2f; border: 1px solid #d32f2f;"{% else %}" style="background-color: rgba(255, 152, 0, 0.2); color: var(--unverified); border: 1px solid var(--unverified);"{% endif %}>
+                                {{ run.status|title }}
+                            </span>
+                        </div>
+                        <div style="font-size: 0.85rem; color: var(--text-secondary);">
+                            {{ run.started_at.strftime('%Y-%m-%d %H:%M:%S') }}
+                        </div>
+                    </div>
+                    {% if run.status == 'completed' %}
+                    <div style="font-size: 0.9rem; color: var(--text-secondary);">
+                        <div>Segments: {{ run.num_segments or 0 }}</div>
+                        <div>Speakers: {{ run.num_speakers or 0 }}</div>
+                        {% if run.processing_time_seconds %}
+                        <div>Duration: {{ "%.1f"|format(run.processing_time_seconds) }}s</div>
+                        {% endif %}
+                    </div>
+                    {% elif run.status == 'failed' and run.error_message %}
+                    <div style="color: #d32f2f; font-size: 0.9rem; margin-top: 0.5rem;">
+                        Error: {{ run.error_message[:200] }}{% if run.error_message|length > 200 %}...{% endif %}
+                    </div>
+                    {% endif %}
+                </div>
+                {% endfor %}
+            </div>
+        </details>
+    </div>
+    {% endfor %}
+</div>
+{% else %}
+<p>No pipeline runs found for this episode.</p>
+{% endif %}
+{% endblock %}

@@ -3,6 +3,8 @@ import uuid
 from sqlalchemy import text, select
 from sqlalchemy.orm import Session
 from database import Base, engine, Speaker, Series
+from pipeline.definitions import get_default_pipeline
+from config import get_config
 
 def init_db():
     # 1. Enable Extensions
@@ -19,15 +21,20 @@ def seed_data():
     Populates the DB with required baseline data.
     """
     with Session(engine) as session:
-        # Check for 'Unknown Speaker' placeholder
-        # We look up by name to avoid creating duplicates on re-runs
-        stmt = select(Speaker).where(Speaker.name == "Unknown Speaker")
+        # Check for 'Unknown Speaker' placeholder with default embedding model
+        # We look up by name and embedding_model to avoid creating duplicates
+        config = get_config()
+        stmt = select(Speaker).where(
+            Speaker.name == "Unknown Speaker",
+            Speaker.embedding_model == config.embedding_model
+        )
         existing_unknown = session.execute(stmt).scalars().first()
 
         if not existing_unknown:
             print("🌱 Seeding 'Unknown Speaker'...")
             unknown_speaker = Speaker(
                 name="Unknown Speaker",
+                embedding_model=config.embedding_model,
                 is_verified=True, # It is a 'known' system placeholder
                 embedding=None    # No specific voice vector yet
             )
@@ -47,6 +54,10 @@ def seed_data():
                 rss_url="http://localhost/rss"
             )
             session.add(test_series)
+        
+        # Seed default pipeline
+        print("🌱 Seeding default pipeline...")
+        get_default_pipeline(session)
         
         session.commit()
         print("✅ Seeding complete.")

@@ -1,0 +1,66 @@
+{% extends "base.html" %}
+
+{% block title %}Pipelines - Podcast Archiver{% endblock %}
+
+{% block content %}
+<h2>Pipelines</h2>
+
+<div style="margin-bottom: 2rem;">
+    <h3>Create New Pipeline</h3>
+    <form method="POST" action="/pipelines" style="max-width: 600px;">
+        <div style="margin-bottom: 1rem;">
+            <label for="name">Name:</label>
+            <input type="text" id="name" name="name" required style="width: 100%; padding: 0.5rem;">
+        </div>
+        <div style="margin-bottom: 1rem;">
+            <label for="description">Description (optional):</label>
+            <textarea id="description" name="description" style="width: 100%; padding: 0.5rem;"></textarea>
+        </div>
+        <div style="margin-bottom: 1rem;">
+            <label for="whisper_model">Whisper Model:</label>
+            <input type="text" id="whisper_model" name="whisper_model" value="large-v3" required style="width: 100%; padding: 0.5rem;">
+        </div>
+        <div style="margin-bottom: 1rem;">
+            <label for="diarization_model">Diarization Model:</label>
+            <input type="text" id="diarization_model" name="diarization_model" value="pyannote/speaker-diarization-3.1" required style="width: 100%; padding: 0.5rem;">
+        </div>
+        <div style="margin-bottom: 1rem;">
+            <label for="embedding_model">Embedding Model:</label>
+            <input type="text" id="embedding_model" name="embedding_model" value="pyannote/embedding" required style="width: 100%; padding: 0.5rem;">
+        </div>
+        <div style="margin-bottom: 1rem;">
+            <label for="speaker_threshold">Speaker Similarity Threshold:</label>
+            <input type="number" id="speaker_threshold" name="speaker_threshold" value="0.85" step="0.01" min="0" max="1" required style="width: 100%; padding: 0.5rem;">
+        </div>
+        <div style="margin-bottom: 1rem;">
+            <label>
+                <input type="checkbox" name="consolidate_segments" value="true" checked>
+                Consolidate Segments
+            </label>
+        </div>
+        <button type="submit" class="save-button">Create Pipeline</button>
+    </form>
+</div>
+
+<h3>Active Pipelines</h3>
+{% if pipelines %}
+<div class="segment-card" style="display: grid; gap: 1rem;">
+    {% for pipeline in pipelines %}
+    <div style="padding: 1rem; border: 1px solid var(--border-color); border-radius: 4px;">
+        <h4><a href="/pipelines/{{ pipeline.id }}">{{ pipeline.name }}</a></h4>
+        {% if pipeline.description %}
+        <p style="color: var(--text-secondary); margin-bottom: 0.5rem;">{{ pipeline.description }}</p>
+        {% endif %}
+        <div style="font-size: 0.9rem; color: var(--text-secondary);">
+            <div>Whisper: {{ pipeline.whisper_model }}</div>
+            <div>Diarization: {{ pipeline.diarization_model }}</div>
+            <div>Embedding: {{ pipeline.embedding_model }}</div>
+            <div>Threshold: {{ pipeline.speaker_similarity_threshold }}</div>
+        </div>
+    </div>
+    {% endfor %}
+</div>
+{% else %}
+<p>No pipelines configured.</p>
+{% endif %}
+{% endblock %}

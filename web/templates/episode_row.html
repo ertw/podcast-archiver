@@ -31,14 +31,26 @@
             
             {% set job = episode.transcription_jobs|sort(attribute='created_at', reverse=true)|first if episode.transcription_jobs else none %}
             
-            <div style="margin-top: 1rem; display: flex; gap: 1rem; align-items: center;">
+            <div style="margin-top: 1rem; display: flex; gap: 1rem; align-items: center; flex-wrap: wrap;">
                 {% if not job %}
                 <span class="status-badge" style="background-color: rgba(128, 128, 128, 0.2); color: #808080; border: 1px solid #808080;">
                     Not transcribed
                 </span>
-                <form method="POST" action="/episodes/{{ episode.id }}/transcribe" style="display: inline;">
+                <form method="POST" action="/episodes/{{ episode.id }}/transcribe" style="display: inline-flex; gap: 0.5rem; align-items: center;">
+                    {% if pipelines %}
+                    <select name="pipeline_id" style="padding: 0.5rem;">
+                        {% for pipeline in pipelines %}
+                        <option value="{{ pipeline.id }}" {% if pipeline.name == "Default" %}selected{% endif %}>
+                            {{ pipeline.name }}
+                        </option>
+                        {% endfor %}
+                    </select>
+                    {% endif %}
                     <button type="submit" class="save-button" style="padding: 0.5rem 1rem; font-size: 0.9rem;">Transcribe</button>
                 </form>
+                {% if episode.episode_id %}
+                <a href="/episodes/{{ episode.episode_id }}/runs" class="save-button" style="text-decoration: none; display: inline-block; padding: 0.5rem 1rem; font-size: 0.9rem;">View Runs</a>
+                {% endif %}
                 {% elif job.status == 'pending' %}
                 <span class="status-badge" style="background-color: rgba(255, 152, 0, 0.2); color: var(--unverified); border: 1px solid var(--unverified);">
                     Queued
@@ -59,6 +71,9 @@
                 <span class="status-badge verified">
                     ✓ Completed
                 </span>
+                {% if episode.episode_id %}
+                <a href="/episodes/{{ episode.episode_id }}/runs" class="save-button" style="text-decoration: none; display: inline-block; padding: 0.5rem 1rem; font-size: 0.9rem;">View Runs</a>
+                {% endif %}
                 {% elif job.status == 'failed' %}
                 <span class="status-badge" style="background-color: rgba(211, 47, 47, 0.2); color: #d32f2f; border: 1px solid #d32f2f;">
                     ✗ Error

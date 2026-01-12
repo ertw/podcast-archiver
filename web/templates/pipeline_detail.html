@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+
+{% block title %}{{ pipeline.name }} - Podcast Archiver{% endblock %}
+
+{% block content %}
+<h2>{{ pipeline.name }}</h2>
+
+{% if pipeline.description %}
+<p style="color: var(--text-secondary); margin-bottom: 1rem;">{{ pipeline.description }}</p>
+{% endif %}
+
+<div style="margin-bottom: 2rem;">
+    <h3>Configuration</h3>
+    <div style="display: grid; grid-template-columns: 200px 1fr; gap: 0.5rem; font-size: 0.9rem;">
+        <div style="font-weight: bold;">Whisper Model:</div>
+        <div>{{ pipeline.whisper_model }}</div>
+        
+        <div style="font-weight: bold;">Diarization Model:</div>
+        <div>{{ pipeline.diarization_model }}</div>
+        
+        <div style="font-weight: bold;">Embedding Model:</div>
+        <div>{{ pipeline.embedding_model }}</div>
+        
+        <div style="font-weight: bold;">Speaker Threshold:</div>
+        <div>{{ pipeline.speaker_similarity_threshold }}</div>
+        
+        <div style="font-weight: bold;">Consolidate Segments:</div>
+        <div>{{ "Yes" if pipeline.consolidate_segments else "No" }}</div>
+        
+        <div style="font-weight: bold;">Config Hash:</div>
+        <div style="font-family: monospace; font-size: 0.8rem;">{{ pipeline.config_hash }}</div>
+        
+        <div style="font-weight: bold;">Total Runs:</div>
+        <div>{{ run_count }}</div>
+    </div>
+</div>
+
+<div>
+    <a href="/pipelines" class="save-button" style="text-decoration: none; display: inline-block;">Back to Pipelines</a>
+</div>
+{% endblock %}

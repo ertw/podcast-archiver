@@ -6,6 +6,7 @@ from pathlib import Path
 from uuid import UUID
 
 from fastapi import FastAPI, Request, Form, Depends, HTTPException
+from typing import Optional
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.templating import Jinja2Templates
@@ -14,11 +15,13 @@ from sqlalchemy import select, func
 from sqlalchemy.orm import Session, selectinload
 
 from config import get_config
-from database import engine, Speaker, Segment, Episode, Series, FeedEpisode, TranscriptionJob
+from database import engine, Speaker, Segment, Episode, Series, FeedEpisode, TranscriptionJob, Pipeline, PipelineRun
 from pipeline.speaker import rename_speaker
 from pipeline.rss import fetch_feed, RSSFetchError
 from pipeline.media import cache_podcast_image, cache_episode_image, get_cached_image_path, MediaDownloadError
 from pipeline.worker import process_next_job, WorkerError
+from pipeline.definitions import get_default_pipeline, list_active_pipelines, create_or_get_pipeline
+from pipeline.api import get_episode_runs, is_episode_processed, get_latest_run
 from datetime import datetime, timezone
 import time
 
@@ -422,6 +425,9 @@ def feed_detail(request: Request, feed_id: str, page: int = 1, db: Session = Dep
     
     total_pages = (total_count + per_page - 1) // per_page
     
+    # Get active pipelines for dropdown
+    pipelines = list_active_pipelines(db)
+    
     return templates.TemplateResponse(
         "feed_detail.html",
         {
@@ -431,6 +437,7 @@ def feed_detail(request: Request, feed_id: str, page: int = 1, db: Session = Dep
             "page": page,
             "total_pages": total_pages,
             "total_count": total_count,
+            "pipelines": pipelines,
         }
     )
 
@@ -582,11 +589,15 @@ def feed_episodes_partial(request: Request, feed_id: str, page: int = 1, db: Ses
     
     episodes = db.execute(stmt).scalars().all()
     
+    # Get active pipelines for dropdown
+    pipelines = list_active_pipelines(db)
+    
     return templates.TemplateResponse(
         "episode_row.html",
         {
             "request": request,
             "episodes": episodes,
+            "pipelines": pipelines,
         }
     )
 
@@ -596,12 +607,17 @@ def feed_episodes_partial(request: Request, feed_id: str, page: int = 1, db: Ses
 # ============================================================================
 
 @app.post("/episodes/{episode_id}/transcribe", response_class=RedirectResponse)
-def queue_episode_transcription(episode_id: str, db: Session = Depends(get_db)):
+def queue_episode_transcription(
+    episode_id: str,
+    pipeline_id: Optional[str] = Form(None),
+    db: Session = Depends(get_db),
+):
     """
     Queue an episode for transcription.
     
     Args:
         episode_id: FeedEpisode UUID string.
+        pipeline_id: Optional Pipeline UUID string. Defaults to "Default" pipeline.
         db: Database session.
         
     Returns:
@@ -631,13 +647,22 @@ def queue_episode_transcription(episode_id: str, db: Session = Depends(get_db)):
     if existing_job:
         raise HTTPException(status_code=400, detail="Episode is already queued or being processed")
     
-    # Check if already transcribed
-    if feed_episode.episode_id:
-        raise HTTPException(status_code=400, detail="Episode is already transcribed")
+    # Get pipeline (default if not specified)
+    if pipeline_id:
+        try:
+            pipeline_uuid = UUID(pipeline_id)
+            pipeline = db.get(Pipeline, pipeline_uuid)
+            if pipeline is None:
+                raise HTTPException(status_code=404, detail="Pipeline not found")
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid pipeline ID format")
+    else:
+        pipeline = get_default_pipeline(db)
     
     # Create transcription job
     job = TranscriptionJob(
         feed_episode_id=feed_episode.id,
+        pipeline_id=pipeline.id,
         status="pending",
         priority=1000,  # Default priority (FIFO)
     )
@@ -645,6 +670,160 @@ def queue_episode_transcription(episode_id: str, db: Session = Depends(get_db)):
     db.commit()
     
     return RedirectResponse(url=f"/feeds/{feed_episode.series_id}", status_code=303)
+
+
+# ============================================================================
+# Pipeline Routes
+# ============================================================================
+
+@app.get("/pipelines", response_class=HTMLResponse)
+def list_pipelines(request: Request, db: Session = Depends(get_db)):
+    """
+    List all pipelines.
+    
+    Args:
+        request: FastAPI request object.
+        db: Database session.
+        
+    Returns:
+        HTML template with pipelines list.
+    """
+    pipelines = list_active_pipelines(db)
+    
+    return templates.TemplateResponse(
+        "pipelines.html",
+        {
+            "request": request,
+            "pipelines": pipelines,
+        }
+    )
+
+
+@app.post("/pipelines", response_class=RedirectResponse)
+def create_pipeline(
+    name: str = Form(...),
+    whisper_model: str = Form(...),
+    diarization_model: str = Form(...),
+    embedding_model: str = Form(...),
+    speaker_threshold: float = Form(0.85),
+    consolidate_segments: bool = Form(True),
+    description: str | None = Form(None),
+    db: Session = Depends(get_db),
+):
+    """
+    Create a new pipeline configuration.
+    
+    Args:
+        name: Pipeline name.
+        whisper_model: Whisper model identifier.
+        diarization_model: Diarization model identifier.
+        embedding_model: Embedding model identifier.
+        speaker_threshold: Similarity threshold (0.0-1.0).
+        consolidate_segments: Whether to consolidate segments.
+        description: Optional description.
+        db: Database session.
+        
+    Returns:
+        Redirect to pipelines list.
+    """
+    pipeline, created = create_or_get_pipeline(
+        db,
+        name=name,
+        whisper_model=whisper_model,
+        diarization_model=diarization_model,
+        embedding_model=embedding_model,
+        speaker_similarity_threshold=speaker_threshold,
+        consolidate_segments=consolidate_segments,
+        description=description,
+    )
+    db.commit()
+    
+    return RedirectResponse(url="/pipelines", status_code=303)
+
+
+@app.get("/pipelines/{pipeline_id}", response_class=HTMLResponse)
+def pipeline_detail(request: Request, pipeline_id: str, db: Session = Depends(get_db)):
+    """
+    Show pipeline detail with runs.
+    
+    Args:
+        request: FastAPI request object.
+        pipeline_id: Pipeline UUID string.
+        db: Database session.
+        
+    Returns:
+        HTML template with pipeline details.
+        
+    Raises:
+        HTTPException: If pipeline not found.
+    """
+    try:
+        pipeline_uuid = UUID(pipeline_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid pipeline ID format")
+    
+    pipeline = db.get(Pipeline, pipeline_uuid)
+    if pipeline is None:
+        raise HTTPException(status_code=404, detail="Pipeline not found")
+    
+    # Get run count
+    run_count = db.scalar(
+        select(func.count(PipelineRun.id))
+        .where(PipelineRun.pipeline_id == pipeline_uuid)
+    ) or 0
+    
+    return templates.TemplateResponse(
+        "pipeline_detail.html",
+        {
+            "request": request,
+            "pipeline": pipeline,
+            "run_count": run_count,
+        }
+    )
+
+
+@app.get("/episodes/{episode_id}/runs", response_class=HTMLResponse)
+def episode_runs(request: Request, episode_id: str, db: Session = Depends(get_db)):
+    """
+    Show all pipeline runs for an episode, grouped by pipeline.
+    
+    Args:
+        request: FastAPI request object.
+        episode_id: Episode UUID string.
+        db: Database session.
+        
+    Returns:
+        HTML template with runs grouped by pipeline.
+        
+    Raises:
+        HTTPException: If episode not found.
+    """
+    try:
+        episode_uuid = UUID(episode_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid episode ID format")
+    
+    episode = db.get(Episode, episode_uuid)
+    if episode is None:
+        raise HTTPException(status_code=404, detail="Episode not found")
+    
+    # Get runs grouped by pipeline
+    runs_by_pipeline = get_episode_runs(db, episode_uuid)
+    
+    # Load pipeline details for each group
+    pipelines = {}
+    for pipeline_id in runs_by_pipeline.keys():
+        pipelines[pipeline_id] = db.get(Pipeline, pipeline_id)
+    
+    return templates.TemplateResponse(
+        "episode_runs.html",
+        {
+            "request": request,
+            "episode": episode,
+            "runs_by_pipeline": runs_by_pipeline,
+            "pipelines": pipelines,
+        }
+    )
 
 
 # ============================================================================
