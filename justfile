@@ -32,9 +32,21 @@ db-up:
 db-down:
     docker compose down
 
-# Initialize the database schema and seed data
-db-init:
-    uv run python init_db.py
+# Apply schema (fresh database)
+db-schema:
+    psql $DATABASE_URL -f database/schema/schema.sql
+
+# Seed baseline data
+db-seed:
+    psql $DATABASE_URL -f database/seed.sql
+    uv run python init_db.py  # For default pipeline (needs config hash)
+
+# Initialize database (schema + seed)
+db-init: db-schema db-seed
+
+# Run a specific migration (Python-based)
+db-migrate FILE:
+    uv run python run_migration.py {{FILE}}
 
 # Drop all database tables
 db-drop:
