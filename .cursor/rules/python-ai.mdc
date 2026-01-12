@@ -1,0 +1,304 @@
+---
+description: Project rules for podcast-archiver - a local podcast transcription and semantic search engine
+globs: ["**/*.py"]
+alwaysApply: true
+---
+
+# Podcast Archiver - Project Rules
+
+## Package Management
+
+**CRITICAL: Use `uv` exclusively. Never use `pip`, `poetry`, or `conda`.**
+
+```bash
+# Installing packages
+uv add <package>
+uv add <package> --dev
+
+# Running scripts
+uv run python <script.py>
+uv run pytest
+
+# Syncing dependencies
+uv sync
+
+# Git-based dependencies go in pyproject.toml [tool.uv.sources]
+```
+
+## Tech Stack
+
+### Core Dependencies
+- **Python**: >= 3.13
+- **Database**: PostgreSQL 16 with pgvector extension
+- **Database Access**: psycopg3 (raw SQL with dict_row)
+- **Audio Processing**: ffmpeg-python
+
+### AI/ML Stack
+- **Transcription**: WhisperX (faster-whisper/CTranslate2 backend)
+- **Diarization**: pyannote-audio 3.x (speaker-diarization-3.1)
+- **Speaker Embeddings**: pyannote/embedding (wespeaker, 512-dim vectors)
+- **Vector Search**: pgvector with HNSW index
+- **Compute**: PyTorch with MPS (Apple Silicon) / CUDA / CPU fallback
+
+### HuggingFace Models (require HF_TOKEN)
+- `pyannote/speaker-diarization-3.1`
+- `pyannote/embedding`
+
+## Coding Standards
+
+### Type Hints (Strict)
+Use modern Python 3.10+ union syntax. Full type hints on all function signatures.
+
+```python
+# Good
+def process(path: Path, conn: psycopg.Connection | None = None) -> dict:
+
+# Bad
+def process(path, conn=None):
+```
+
+### Docstrings (Google Style)
+All public functions must have docstrings with Args, Returns, and Raises sections.
+
+```python
+def normalize_audio(input_path: Path) -> tuple[Path, AudioMetadata, str]:
+    """
+    Convert audio file to 16kHz mono WAV format.
+    
+    Args:
+        input_path: Path to the input audio file (MP3, M4A, etc.)
+        
+    Returns:
+        Tuple of (wav_path, metadata, source_hash).
+        
+    Raises:
+        AudioProcessingError: If FFmpeg conversion fails.
+        FileNotFoundError: If input file doesn't exist.
+    """
+```
+
+### Data Models
+- Use `@dataclass` for intermediate pipeline data (pipeline/models.py)
+- Use `dict` with `dict_row` cursor for database results
+- UUID primary keys for all database tables
+
+```python
+# Dataclass for pipeline data
+@dataclass
+class TranscriptResult:
+    segments: list[TranscriptSegment]
+    language: str = "en"
+
+# Database results are dicts from psycopg dict_row
+with conn.cursor(row_factory=dict_row) as cur:
+    cur.execute("SELECT * FROM speakers WHERE id = %s", [speaker_id])
+    speaker = cur.fetchone()  # Returns dict or None
+```
+
+### Configuration
+Use dataclass-based config loaded from environment variables:
+
+```python
+@dataclass
+class PipelineConfig:
+    whisper_model: str = "medium"
+    device: str = "mps"
+    hf_token: str = field(default_factory=lambda: os.getenv("HF_TOKEN", ""))
+```
+
+Access via `get_config()` from `config.py`.
+
+### Error Handling
+Use custom exception hierarchy. All pipeline exceptions inherit from `PipelineError`.
+
+```python
+class PipelineError(Exception):
+    def __init__(self, message: str, details: str | None = None):
+        self.message = message
+        self.details = details
+
+class TranscriptionError(PipelineError):
+    def __init__(self, message: str, model_name: str | None = None, device: str | None = None):
+        # Include actionable context
+```
+
+Always include actionable details in exceptions (file paths, model names, device info).
+
+## AI/ML Patterns
+
+### Model Caching
+Cache loaded models at module level to avoid expensive reloads:
+
+```python
+_model_cache: dict[str, object] = {}
+
+def load_model(name: str) -> Model:
+    if name in _model_cache:
+        return _model_cache[name]
+    model = Model.from_pretrained(name)
+    _model_cache[name] = model
+    return model
+```
+
+Provide `clear_model_cache()` functions for memory management.
+
+### Device Selection
+Auto-detect compute device with fallbacks:
+- WhisperX: CPU only (CTranslate2 doesn't support MPS)
+- PyAnnote: MPS → CUDA → CPU
+
+```python
+def _get_device() -> str:
+    if preferred == "cuda" and torch.cuda.is_available():
+        return "cuda"
+    elif preferred == "mps" and torch.backends.mps.is_available():
+        return "mps"
+    return "cpu"
+```
+
+### PyTorch 2.6 Compatibility
+PyAnnote models require `weights_only=False` for torch.load. Apply patch early:
+
+```python
+# In pipeline/_torch_compat.py (imported first in __init__.py)
+_original_torch_load = torch.load
+def _patched_torch_load(*args, **kwargs):
+    kwargs["weights_only"] = False
+    return _original_torch_load(*args, **kwargs)
+torch.load = _patched_torch_load
+```
+
+### Embedding Dimensions
+- Speaker embeddings (pyannote/embedding): **512 dimensions**
+- Text embeddings (future): 1536 dimensions (OpenAI text-embedding-3-small)
+
+Keep `EMBEDDING_DIM` constants in sync with database vector column sizes.
+
+## Database Patterns
+
+### pgvector Indexes
+Use HNSW for fast cosine similarity search. Defined in `database/schema/schema.sql`:
+
+```sql
+CREATE INDEX speaker_embedding_idx ON speakers 
+    USING hnsw (embedding_v512 vector_cosine_ops)
+    WITH (m = 16, ef_construction = 64);
+```
+
+### Similarity Queries
+Use pgvector's `<=>` operator for cosine distance. Always filter by `embedding_model` for compatibility:
+
+```sql
+SELECT *, 1 - (embedding_v512 <=> $1) AS similarity
+FROM speakers
+WHERE embedding_model = $2
+  AND (embedding_v512 <=> $1) <= $3
+ORDER BY embedding_v512 <=> $1
+```
+
+**CRITICAL**: Speaker embeddings are scoped by `embedding_model`. Never compare embeddings from different models.
+
+### Vector Column Naming
+**CRITICAL**: All pgvector columns MUST include dimension in the name using `_v{dim}` suffix:
+- `embedding_v512` (not `embedding`)
+- `text_embedding_v1536` (not `text_embedding`)
+
+This makes vector dimensions explicit in the schema and enables future tooling integration.
+
+### SQL File Organization
+SQL files are organized as follows:
+- Schema: `database/schema/schema.sql`
+- Queries: `database/queries/{table}.sql` (reference/documentation)
+- Migrations: `database/migrations/{number}_{description}.sql`
+- Seed data: `database/seed.sql`
+
+Query files in `database/queries/` serve as documentation for the queries used in the codebase. The actual queries are written inline in Python using psycopg3.
+
+### No ORM
+Do NOT use SQLAlchemy ORM. Use:
+- `psycopg` for connections (via `database.pool`)
+- `psycopg.rows.dict_row` for dictionary-based results
+- Raw SQL queries with parameterized placeholders (`%s`)
+- Connection context managers: `with pool.connection() as conn:`
+
+### Idempotency
+Use content hashing (SHA-256) for deduplication:
+- Store `source_hash` in Episode table
+- Use hash for deterministic WAV filenames
+- Check hash before processing to skip duplicates
+
+### Deterministic Config Hashing
+Use SHA-256 hashing for idempotent resource creation:
+
+```python
+def compute_pipeline_hash(whisper_model: str, ...) -> str:
+    config = {"whisper_model": whisper_model, ...}
+    canonical = json.dumps(config, sort_keys=True, separators=(',', ':'))
+    return hashlib.sha256(canonical.encode()).hexdigest()[:16]
+```
+
+### Pipeline Architecture
+- `Pipeline`: Named configurations with deterministic `config_hash` for idempotent creation
+- `PipelineRun`: Execution records linking Pipeline to Episode with status/metrics
+- Segments belong to PipelineRun (not Episode directly)
+- Speakers are scoped by `embedding_model` for cross-pipeline compatibility
+
+### Foreign Key Indexes
+PostgreSQL does NOT auto-create indexes on FK columns. Always add explicit indexes in `database/schema/schema.sql`:
+
+```sql
+CREATE INDEX ix_pipeline_runs_episode_id ON pipeline_runs(episode_id);
+CREATE INDEX ix_pipeline_runs_pipeline_id ON pipeline_runs(pipeline_id);
+```
+
+## Project Structure
+
+```
+podcast-archiver/
+├── config.py              # Global configuration + compute_pipeline_hash()
+├── database/              # Database layer
+│   ├── __init__.py        # Connection pool (psycopg3)
+│   ├── vector_types.py    # Vector512, Vector1536 type aliases
+│   ├── schema/
+│   │   └── schema.sql     # All CREATE TABLE statements
+│   ├── queries/           # SQL query reference files
+│   │   ├── speakers.sql
+│   │   ├── episodes.sql
+│   │   └── ...
+│   ├── seed.sql           # Seed data
+│   └── migrations/        # Schema migrations
+├── init_db.py             # Database initialization + default pipeline seeding
+├── pipeline/
+│   ├── __init__.py        # Public API exports
+│   ├── _torch_compat.py   # PyTorch compatibility patches
+│   ├── api.py             # Query helpers (get_episode_runs, etc.)
+│   ├── audio.py           # FFmpeg normalization
+│   ├── definitions.py     # Pipeline CRUD operations
+│   ├── diarization.py     # PyAnnote speaker diarization
+│   ├── exceptions.py      # Custom exceptions
+│   ├── media.py           # Image caching (podcast covers, episode art)
+│   ├── merge.py           # Align transcript with speakers
+│   ├── models.py          # Dataclasses
+│   ├── processor.py       # Main orchestrator (run_pipeline)
+│   ├── rss.py             # RSS feed parsing
+│   ├── speaker.py         # pgvector similarity matching (scoped by embedding_model)
+│   ├── transcription.py   # WhisperX transcription
+│   └── worker.py          # Job queue processing
+├── web/                   # FastAPI web application
+├── run_migration.py       # Execute SQL migration files
+├── run_pipeline.py        # CLI for processing episodes
+├── run_web.py             # Start the web server
+├── pyproject.toml         # Dependencies (uv managed)
+└── docker-compose.yml     # PostgreSQL + pgvector
+```
+
+## Environment Variables
+
+Required:
+- `HF_TOKEN`: HuggingFace token for PyAnnote models
+
+Optional:
+- `DATABASE_URL`: PostgreSQL connection string
+- `WHISPER_MODEL`: tiny/base/small/medium/large-v3
+- `COMPUTE_DEVICE`: mps/cuda/cpu
+- `SPEAKER_THRESHOLD`: Cosine similarity threshold (default: 0.85)
