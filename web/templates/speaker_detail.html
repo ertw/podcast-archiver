@@ -53,7 +53,7 @@
                 
                 <div class="audio-player">
                     <audio controls preload="metadata">
-                        <source src="/audio/{{ segment.episode.file_path | basename }}#t={{ segment.start_time }},{{ segment.end_time }}">
+                        <source src="/audio/{{ segment.episode_file_path | basename }}#t={{ segment.start_time }},{{ segment.end_time }}">
                         Your browser does not support the audio element.
                     </audio>
                 </div>

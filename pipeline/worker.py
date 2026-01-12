@@ -1,4 +1,3 @@
-# pipeline/worker.py
 """
 Worker function for processing transcription jobs from the queue.
 """
@@ -8,10 +7,9 @@ from pathlib import Path
 from uuid import UUID
 
 import httpx
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+import psycopg
 
-from database import TranscriptionJob, FeedEpisode, Episode, Pipeline
+from database import pool
 from pipeline.processor import run_pipeline, get_or_create_episode, normalize_audio, get_or_create_series
 from pipeline.exceptions import PipelineError
 from pipeline.audio import get_file_hash
@@ -22,95 +20,144 @@ class WorkerError(PipelineError):
     pass
 
 
-def process_next_job(session: Session) -> TranscriptionJob | None:
+def process_next_job(conn: psycopg.Connection) -> dict | None:
     """
     Process the next pending job in the queue.
     
     Called manually via POST /queue/process. Does NOT poll automatically.
     
     Args:
-        session: SQLAlchemy session.
+        conn: Database connection.
         
     Returns:
-        The processed job, or None if queue is empty.
+        The processed job dict, or None if queue is empty.
         
     Raises:
         WorkerError: If processing fails.
     """
-    # Check if any job is already in progress
-    in_progress = session.scalar(
-        select(TranscriptionJob)
-        .where(TranscriptionJob.status == "in_progress")
-        .limit(1)
-    )
-    
-    if in_progress:
-        raise WorkerError("A transcription job is already in progress", details=str(in_progress.id))
-    
-    # Get next pending job ordered by priority, then created_at
-    stmt = (
-        select(TranscriptionJob)
-        .where(TranscriptionJob.status == "pending")
-        .order_by(TranscriptionJob.priority, TranscriptionJob.created_at)
-        .limit(1)
-        .with_for_update(skip_locked=True)  # Prevent race conditions
-    )
-    
-    job = session.execute(stmt).scalar_one_or_none()
-    
-    if job is None:
-        return None
-    
-    # Load the feed episode
-    feed_episode = session.get(FeedEpisode, job.feed_episode_id)
-    if feed_episode is None:
-        job.status = "failed"
-        job.error_message = f"FeedEpisode {job.feed_episode_id} not found"
-        job.completed_at = datetime.utcnow()
-        session.commit()
-        return job
-    
-    # Update job status to in_progress
-    job.status = "in_progress"
-    job.started_at = datetime.utcnow()
-    session.commit()
+    with conn.cursor() as cur:
+        # Check if any job is already in progress
+        cur.execute("SELECT id FROM transcription_jobs WHERE status = 'in_progress' LIMIT 1")
+        in_progress = cur.fetchone()
+        
+        if in_progress:
+            raise WorkerError("A transcription job is already in progress", details=str(in_progress[0]))
+        
+        # Get next pending job ordered by priority, then created_at
+        # Use FOR UPDATE SKIP LOCKED to prevent race conditions
+        cur.execute("""
+            SELECT * FROM transcription_jobs 
+            WHERE status = 'pending'
+            ORDER BY priority ASC, created_at ASC
+            LIMIT 1
+            FOR UPDATE SKIP LOCKED
+        """)
+        
+        job_row = cur.fetchone()
+        
+        if job_row is None:
+            return None
+        
+        job = {
+            "id": job_row[0],
+            "feed_episode_id": job_row[1],
+            "pipeline_id": job_row[2],
+            "status": job_row[3],
+            "priority": job_row[4],
+            "error_message": job_row[5],
+            "created_at": job_row[6],
+            "started_at": job_row[7],
+            "completed_at": job_row[8],
+        }
+        
+        # Load the feed episode
+        cur.execute("SELECT * FROM feed_episodes WHERE id = %s", [job["feed_episode_id"]])
+        feed_row = cur.fetchone()
+        
+        if feed_row is None:
+            cur.execute("""
+                UPDATE transcription_jobs 
+                SET status = 'failed', error_message = %s, completed_at = %s
+                WHERE id = %s
+            """, [f"FeedEpisode {job['feed_episode_id']} not found", datetime.utcnow(), job["id"]])
+            conn.commit()
+            return job
+        
+        feed_episode = {
+            "id": feed_row[0],
+            "series_id": feed_row[1],
+            "guid": feed_row[2],
+            "title": feed_row[3],
+            "description": feed_row[4],
+            "audio_url": feed_row[5],
+            "image_url": feed_row[6],
+            "image_cached_path": feed_row[7],
+            "duration_seconds": feed_row[8],
+            "pub_date": feed_row[9],
+            "episode_id": feed_row[10],
+        }
+        
+        # Update job status to in_progress
+        cur.execute("""
+            UPDATE transcription_jobs 
+            SET status = 'in_progress', started_at = %s
+            WHERE id = %s
+        """, [datetime.utcnow(), job["id"]])
+        conn.commit()
     
     temp_file = None
     
     try:
         # Download audio file to temp directory
-        print(f"Downloading audio from {feed_episode.audio_url}...")
+        print(f"Downloading audio from {feed_episode['audio_url']}...")
         
         with tempfile.NamedTemporaryFile(delete=False, suffix=".mp3") as tmp:
             temp_file = Path(tmp.name)
             
             with httpx.Client(timeout=300.0) as client:  # 5 minute timeout for large files
-                response = client.get(feed_episode.audio_url, follow_redirects=True)
+                response = client.get(feed_episode["audio_url"], follow_redirects=True)
                 response.raise_for_status()
                 temp_file.write_bytes(response.content)
         
         print(f"Downloaded {temp_file.stat().st_size / 1024 / 1024:.1f} MB")
         
         # Load pipeline from job
-        pipeline = session.get(Pipeline, job.pipeline_id)
-        if pipeline is None:
-            raise WorkerError(f"Pipeline {job.pipeline_id} not found", details=str(job.id))
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM pipelines WHERE id = %s", [job["pipeline_id"]])
+            pipeline_row = cur.fetchone()
+            
+            if pipeline_row is None:
+                raise WorkerError(f"Pipeline {job['pipeline_id']} not found", details=str(job["id"]))
+            
+            pipeline = {
+                "id": pipeline_row[0],
+                "name": pipeline_row[1],
+                "description": pipeline_row[2],
+                "whisper_model": pipeline_row[3],
+                "diarization_model": pipeline_row[4],
+                "embedding_model": pipeline_row[5],
+                "speaker_similarity_threshold": pipeline_row[6],
+                "consolidate_segments": pipeline_row[7],
+                "config_hash": pipeline_row[8],
+                "created_at": pipeline_row[9],
+                "is_active": pipeline_row[10],
+            }
         
         # Normalize audio and get metadata
         from pipeline.models import AudioMetadata
         wav_path, metadata, source_hash = normalize_audio(temp_file)
         
         # Get or create series
-        series = get_or_create_series(session, metadata, feed_episode.series_id)
+        series = get_or_create_series(conn, metadata, feed_episode["series_id"])
         
         # Get or create episode
         episode = get_or_create_episode(
-            session,
+            conn,
             feed_episode,
             wav_path,
             metadata,
             source_hash,
-            series.id,
+            series["id"],
         )
         
         # Execute pipeline
@@ -118,31 +165,42 @@ def process_next_job(session: Session) -> TranscriptionJob | None:
             audio_path=temp_file,
             pipeline=pipeline,
             episode=episode,
-            session=session,
+            conn=conn,
         )
         
         # Link the feed episode to the processed episode
-        feed_episode.episode_id = episode.id
-        session.flush()
+        with conn.cursor() as cur:
+            cur.execute("UPDATE feed_episodes SET episode_id = %s WHERE id = %s", 
+                       [episode["id"], feed_episode["id"]])
         
         # Update job status to completed
-        job.status = "completed"
-        job.completed_at = datetime.utcnow()
-        session.commit()
+        with conn.cursor() as cur:
+            cur.execute("""
+                UPDATE transcription_jobs 
+                SET status = 'completed', completed_at = %s
+                WHERE id = %s
+            """, [datetime.utcnow(), job["id"]])
+        conn.commit()
         
-        print(f"✅ Job {job.id} completed successfully")
+        print(f"✅ Job {job['id']} completed successfully")
         return job
         
     except Exception as e:
-        # Update job status to failed
-        job.status = "failed"
-        job.error_message = str(e)
-        job.completed_at = datetime.utcnow()
-        session.commit()
+        # Rollback the failed transaction before updating job status
+        conn.rollback()
         
-        error_msg = f"Job {job.id} failed: {e}"
+        # Update job status to failed
+        with conn.cursor() as cur:
+            cur.execute("""
+                UPDATE transcription_jobs 
+                SET status = 'failed', error_message = %s, completed_at = %s
+                WHERE id = %s
+            """, [str(e), datetime.utcnow(), job["id"]])
+        conn.commit()
+        
+        error_msg = f"Job {job['id']} failed: {e}"
         print(f"❌ {error_msg}")
-        raise WorkerError(error_msg, details=str(job.id)) from e
+        raise WorkerError(error_msg, details=str(job["id"])) from e
         
     finally:
         # Clean up temp file

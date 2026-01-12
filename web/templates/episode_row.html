@@ -29,7 +29,9 @@
                 {% endif %}
             </div>
             
-            {% set job = episode.transcription_jobs|sort(attribute='created_at', reverse=true)|first if episode.transcription_jobs else none %}
+            {# Get the most recent job - transcription_jobs is a JSON array from json_agg #}
+            {% set jobs_list = episode.transcription_jobs if episode.transcription_jobs is iterable and episode.transcription_jobs is not string else [] %}
+            {% set job = jobs_list|sort(attribute='created_at', reverse=true)|first if jobs_list else none %}
             
             <div style="margin-top: 1rem; display: flex; gap: 1rem; align-items: center; flex-wrap: wrap;">
                 {% if not job %}

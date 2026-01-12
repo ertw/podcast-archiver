@@ -32,6 +32,9 @@ class PipelineConfig:
     # Directory for storing processed WAV files
     output_wav_dir: Path = field(default_factory=lambda: Path("./processed_audio"))
     
+    # Maximum episodes to import from a feed (0 = unlimited)
+    max_feed_episodes: int = 5
+    
     # PyAnnote model identifiers
     diarization_model: str = "pyannote/speaker-diarization-3.1"
     embedding_model: str = "pyannote/embedding"
@@ -55,12 +58,14 @@ class PipelineConfig:
             HF_TOKEN: HuggingFace API token
             SPEAKER_THRESHOLD: Similarity threshold for speaker matching
             OUTPUT_WAV_DIR: Directory for processed audio files
+            MAX_FEED_EPISODES: Max episodes to import from a feed (0 = unlimited)
         """
         return cls(
             whisper_model=os.getenv("WHISPER_MODEL", "large-v3"),
             hf_token=os.getenv("HF_TOKEN", ""),
             speaker_similarity_threshold=float(os.getenv("SPEAKER_THRESHOLD", "0.85")),
             output_wav_dir=Path(os.getenv("OUTPUT_WAV_DIR", "./processed_audio")),
+            max_feed_episodes=int(os.getenv("MAX_FEED_EPISODES", "5")),
         )
 
 

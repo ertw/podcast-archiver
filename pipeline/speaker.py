@@ -1,19 +1,22 @@
-# pipeline/speaker.py
 """
 Speaker matching and management using pgvector.
 Matches voice embeddings against known speakers using cosine similarity.
 """
 from datetime import datetime
 from uuid import UUID
+from typing import TYPE_CHECKING
 
-from sqlalchemy import select, text
-from sqlalchemy.orm import Session
+import psycopg
 
 from config import get_config
-from database import Speaker
+from database.queries import execute_one, SPEAKERS
 from pipeline.exceptions import SpeakerMatchingError
 from pipeline.models import SpeakerEmbedding
 
+if TYPE_CHECKING:
+    # Type alias for speaker dicts returned from database queries
+    from typing import Any
+    Speaker = dict[str, Any]
 
 # Expected embedding dimension (pyannote/embedding uses wespeaker which outputs 512-dim)
 EMBEDDING_DIM = 512
@@ -30,17 +33,28 @@ def _validate_embedding(embedding: list[float]) -> None:
         raise SpeakerMatchingError(
             f"Invalid embedding dimension: expected {EMBEDDING_DIM}, got {len(embedding)}. "
             f"Check that your pyannote embedding model matches EMBEDDING_DIM in speaker.py "
-            f"and Vector() size in database.py",
+            f"and vector size in database schema",
             embedding_dim=len(embedding)
         )
 
 
+def _row_to_speaker_dict(row: tuple) -> dict:
+    """Convert a speaker query result row to a dict."""
+    return {
+        "id": row[0],
+        "name": row[1],
+        "embedding_v512": row[2],
+        "embedding_model": row[3],
+        "is_verified": row[4],
+    }
+
+
 def find_similar_speaker(
-    session: Session,
+    conn: psycopg.Connection,
     embedding: list[float],
     embedding_model: str,
     threshold: float | None = None,
-) -> tuple[Speaker | None, float]:
+) -> tuple[dict | None, float]:
     """
     Find the most similar speaker in the database, scoped by embedding model.
     
@@ -48,13 +62,13 @@ def find_similar_speaker(
     Cosine similarity = 1 - cosine distance.
     
     Args:
-        session: SQLAlchemy session.
+        conn: Database connection.
         embedding: 512-dimensional voice embedding.
         embedding_model: Model identifier that created this embedding (for compatibility).
         threshold: Minimum similarity threshold. Defaults to config.
         
     Returns:
-        Tuple of (speaker, similarity). Speaker is None if no match above threshold.
+        Tuple of (speaker_dict, similarity). speaker_dict is None if no match above threshold.
         
     Raises:
         SpeakerMatchingError: If query fails.
@@ -71,40 +85,21 @@ def find_similar_speaker(
         # We want similarity >= threshold, so distance <= (1 - threshold)
         max_distance = 1.0 - threshold
         
-        # Raw SQL for the vector query (SQLAlchemy ORM integration with pgvector)
-        # Filter by embedding_model to ensure compatibility
-        query = text("""
-            SELECT 
-                id,
-                name,
-                embedding,
-                is_verified,
-                1 - (embedding <=> :query_embedding) AS similarity
-            FROM speakers
-            WHERE embedding IS NOT NULL
-              AND embedding_model = :embedding_model
-              AND (embedding <=> :query_embedding) <= :max_distance
-            ORDER BY embedding <=> :query_embedding
-            LIMIT 1
-        """)
-        
-        result = session.execute(
-            query,
-            {
-                "query_embedding": str(embedding),
-                "embedding_model": embedding_model,
-                "max_distance": max_distance,
-            }
-        ).fetchone()
+        # Embedding appears 3 times in query: SELECT similarity, WHERE distance check, ORDER BY
+        result = execute_one(
+            conn,
+            SPEAKERS,
+            "FindSimilarSpeaker",
+            [embedding, embedding_model, embedding, max_distance, embedding],
+        )
         
         if result is None:
             return None, 0.0
         
-        # Fetch the full Speaker object
-        speaker = session.get(Speaker, result.id)
-        similarity = float(result.similarity)
+        speaker_dict = _row_to_speaker_dict(result)
+        similarity = float(result[5])  # similarity is the 6th column
         
-        return speaker, similarity
+        return speaker_dict, similarity
         
     except Exception as e:
         raise SpeakerMatchingError(
@@ -114,24 +109,24 @@ def find_similar_speaker(
 
 
 def match_or_create_speaker(
-    session: Session,
+    conn: psycopg.Connection,
     embedding: list[float],
     embedding_model: str,
     threshold: float | None = None,
     label_hint: str | None = None,
-) -> tuple[Speaker, bool]:
+) -> tuple[dict, bool]:
     """
     Match embedding to existing speaker or create a new one.
     
     Args:
-        session: SQLAlchemy session.
+        conn: Database connection.
         embedding: 512-dimensional voice embedding.
         embedding_model: Model identifier that created this embedding.
         threshold: Similarity threshold. Defaults to config (0.85).
         label_hint: Optional hint for naming new speakers (e.g., "SPEAKER_00").
         
     Returns:
-        Tuple of (Speaker, is_new). is_new is True if speaker was created.
+        Tuple of (speaker_dict, is_new). is_new is True if speaker was created.
         
     Raises:
         SpeakerMatchingError: If operation fails.
@@ -140,7 +135,7 @@ def match_or_create_speaker(
     
     # Try to find existing match
     existing_speaker, similarity = find_similar_speaker(
-        session,
+        conn,
         embedding,
         embedding_model=embedding_model,
         threshold=threshold,
@@ -158,25 +153,23 @@ def match_or_create_speaker(
     else:
         name = f"Unknown Speaker - {timestamp}"
     
-    new_speaker = Speaker(
-        name=name,
-        embedding=embedding,
-        embedding_model=embedding_model,
-        is_verified=False,
+    result = execute_one(
+        conn,
+        SPEAKERS,
+        "CreateSpeaker",
+        [name, embedding_model, embedding, False],
     )
     
-    session.add(new_speaker)
-    session.flush()  # Get the ID without committing
-    
+    new_speaker = _row_to_speaker_dict(result)
     return new_speaker, True
 
 
 def get_speaker_mapping(
-    session: Session,
+    conn: psycopg.Connection,
     speaker_embeddings: dict[str, SpeakerEmbedding],
     embedding_model: str,
     threshold: float | None = None,
-) -> dict[str, Speaker]:
+) -> dict[str, dict]:
     """
     Map diarization speaker labels to database Speaker records.
     
@@ -184,21 +177,21 @@ def get_speaker_mapping(
     existing speaker or creates a new one.
     
     Args:
-        session: SQLAlchemy session.
+        conn: Database connection.
         speaker_embeddings: Dict mapping speaker labels to embeddings.
-        embedding_model: Model identifier that created these embeddings.
+        embedding_model: Model identifier for speaker embeddings.
         threshold: Similarity threshold.
         
     Returns:
-        Dict mapping speaker labels (e.g., "SPEAKER_00") to Speaker objects.
+        Dict mapping speaker labels (e.g., "SPEAKER_00") to speaker dicts.
     """
-    mapping: dict[str, Speaker] = {}
+    mapping: dict[str, dict] = {}
     
     for label, speaker_emb in speaker_embeddings.items():
         try:
             print(f"      Processing speaker {label} (embedding dim: {len(speaker_emb.embedding)})")
             speaker, is_new = match_or_create_speaker(
-                session,
+                conn,
                 speaker_emb.embedding,
                 embedding_model=embedding_model,
                 threshold=threshold,
@@ -207,16 +200,16 @@ def get_speaker_mapping(
             mapping[label] = speaker
             
             if is_new:
-                print(f"      → Created new speaker: {speaker.name}")
+                print(f"      → Created new speaker: {speaker['name']}")
             else:
-                print(f"      → Matched {label} to existing speaker: {speaker.name}")
+                print(f"      → Matched {label} to existing speaker: {speaker['name']}")
                 
         except SpeakerMatchingError as e:
             # If matching fails for one speaker, use a fallback
             print(f"      ⚠️  Speaker matching failed for {label}: {e}")
             print(f"         Falling back to Unknown Speaker")
             # Try to find or create "Unknown Speaker" as fallback
-            fallback = get_or_create_unknown_speaker(session, embedding_model)
+            fallback = get_or_create_unknown_speaker(conn, embedding_model)
             mapping[label] = fallback
     
     if not speaker_embeddings:
@@ -225,7 +218,7 @@ def get_speaker_mapping(
     return mapping
 
 
-def get_or_create_unknown_speaker(session: Session, embedding_model: str | None = None) -> Speaker:
+def get_or_create_unknown_speaker(conn: psycopg.Connection, embedding_model: str | None = None) -> dict:
     """
     Get the default "Unknown Speaker" placeholder.
     
@@ -233,105 +226,125 @@ def get_or_create_unknown_speaker(session: Session, embedding_model: str | None 
     is available for a detected speaker.
     
     Args:
-        session: SQLAlchemy session.
+        conn: Database connection.
         embedding_model: Optional embedding model identifier. If None, uses config default.
         
     Returns:
-        The Unknown Speaker record.
+        The Unknown Speaker record as a dict.
     """
     if embedding_model is None:
         from config import get_config
         embedding_model = get_config().embedding_model
     
     # Try to find existing Unknown Speaker with matching embedding_model
-    stmt = select(Speaker).where(
-        Speaker.name == "Unknown Speaker",
-        Speaker.embedding_model == embedding_model
+    result = execute_one(
+        conn,
+        SPEAKERS,
+        "GetUnknownSpeaker",
+        [embedding_model],
     )
-    speaker = session.execute(stmt).scalars().first()
     
-    if speaker is None:
-        # Create if doesn't exist
-        speaker = Speaker(
-            name="Unknown Speaker",
-            embedding_model=embedding_model,
-            is_verified=True,  # System placeholder
-            embedding=None,
-        )
-        session.add(speaker)
-        session.flush()
+    if result is not None:
+        return _row_to_speaker_dict(result)
     
-    return speaker
+    # Create if doesn't exist
+    result = execute_one(
+        conn,
+        SPEAKERS,
+        "CreateSpeakerWithoutEmbedding",
+        ["Unknown Speaker", embedding_model, True],
+    )
+    
+    return _row_to_speaker_dict(result)
 
 
 def update_speaker_embedding(
-    session: Session,
+    conn: psycopg.Connection,
     speaker_id: UUID,
     new_embedding: list[float],
     replace: bool = False,
-) -> Speaker:
+) -> dict:
     """
     Update a speaker's voice embedding.
     
     Useful for improving speaker recognition over time.
     
     Args:
-        session: SQLAlchemy session.
+        conn: Database connection.
         speaker_id: Speaker UUID.
         new_embedding: New 512-dim embedding.
         replace: If True, replace embedding. If False, average with existing.
         
     Returns:
-        Updated Speaker.
+        Updated speaker dict.
         
     Raises:
         ValueError: If speaker not found.
     """
     _validate_embedding(new_embedding)
     
-    speaker = session.get(Speaker, speaker_id)
-    if speaker is None:
+    # Get existing speaker embedding
+    result = execute_one(
+        conn,
+        SPEAKERS,
+        "GetSpeakerEmbedding",
+        [speaker_id],
+    )
+    
+    if result is None:
         raise ValueError(f"Speaker not found: {speaker_id}")
     
-    if replace or speaker.embedding is None:
-        speaker.embedding = new_embedding
+    old_embedding = result[0]
+    
+    if replace or old_embedding is None:
+        final_embedding = new_embedding
     else:
         # Average the embeddings (simple approach)
         # A more sophisticated approach would use weighted averaging
-        old = speaker.embedding
-        averaged = [(o + n) / 2 for o, n in zip(old, new_embedding)]
-        speaker.embedding = averaged
+        averaged = [(o + n) / 2 for o, n in zip(old_embedding, new_embedding)]
+        final_embedding = averaged
     
-    return speaker
+    # Update - parameter order: embedding, speaker_id
+    result = execute_one(
+        conn,
+        SPEAKERS,
+        "UpdateSpeakerEmbedding",
+        [final_embedding, speaker_id],
+    )
+    
+    return _row_to_speaker_dict(result)
 
 
 def rename_speaker(
-    session: Session,
+    conn: psycopg.Connection,
     speaker_id: UUID,
     new_name: str,
     verify: bool = True,
-) -> Speaker:
+) -> dict:
     """
     Rename a speaker (e.g., after human verification).
     
     Args:
-        session: SQLAlchemy session.
+        conn: Database connection.
         speaker_id: Speaker UUID.
         new_name: New display name.
         verify: Whether to mark as verified.
         
     Returns:
-        Updated Speaker.
+        Updated speaker dict.
         
     Raises:
         ValueError: If speaker not found.
     """
-    speaker = session.get(Speaker, speaker_id)
-    if speaker is None:
+    # Parameter order: name, is_verified, speaker_id
+    result = execute_one(
+        conn,
+        SPEAKERS,
+        "UpdateSpeakerName",
+        [new_name, verify, speaker_id],
+    )
+    
+    if result is None:
         raise ValueError(f"Speaker not found: {speaker_id}")
     
-    speaker.name = new_name
-    if verify:
-        speaker.is_verified = True
-    
-    return speaker
+    return _row_to_speaker_dict(result)

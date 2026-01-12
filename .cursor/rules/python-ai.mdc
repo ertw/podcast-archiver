@@ -186,14 +186,22 @@ CREATE INDEX speaker_embedding_idx ON speakers
 ```
 
 ### Similarity Queries
-Use pgvector's `<=>` operator for cosine distance. Always filter by `embedding_model` for compatibility:
+Use pgvector's `<=>` operator for cosine distance. Always filter by `embedding_model` for compatibility.
+
+**CRITICAL**: psycopg3 uses `%s` placeholders (NOT PostgreSQL's `$1`/`$2` style). Each placeholder must be passed separately, even if the same value is used multiple times:
 
 ```sql
-SELECT *, 1 - (embedding_v512 <=> $1) AS similarity
+-- SQL query (in .sql files or inline)
+SELECT *, 1 - (embedding_v512 <=> %s::vector) AS similarity
 FROM speakers
-WHERE embedding_model = $2
-  AND (embedding_v512 <=> $1) <= $3
-ORDER BY embedding_v512 <=> $1
+WHERE embedding_model = %s
+  AND (embedding_v512 <=> %s::vector) <= %s
+ORDER BY embedding_v512 <=> %s::vector
+```
+
+```python
+# Python - pass embedding 3 times since %s can't be reused like $1
+cur.execute(query, [embedding, embedding_model, embedding, max_distance, embedding])
 ```
 
 **CRITICAL**: Speaker embeddings are scoped by `embedding_model`. Never compare embeddings from different models.
@@ -208,11 +216,20 @@ This makes vector dimensions explicit in the schema and enables future tooling i
 ### SQL File Organization
 SQL files are organized as follows:
 - Schema: `database/schema/schema.sql`
-- Queries: `database/queries/{table}.sql` (reference/documentation)
+- Queries: `database/queries/{table}.sql` (loaded via `database/queries.py`)
 - Migrations: `database/migrations/{number}_{description}.sql`
 - Seed data: `database/seed.sql`
 
-Query files in `database/queries/` serve as documentation for the queries used in the codebase. The actual queries are written inline in Python using psycopg3.
+Query files use `%s` placeholders and are loaded via `database/queries.py`:
+
+```python
+from database.queries import execute_one, SPEAKERS
+
+# Load and execute a named query from speakers.sql
+result = execute_one(conn, SPEAKERS, "FindSimilarSpeaker", [embedding, model, embedding, max_dist, embedding])
+```
+
+Most queries are written inline in Python. The `.sql` files provide reusable named queries for complex operations like speaker similarity matching.
 
 ### No ORM
 Do NOT use SQLAlchemy ORM. Use:
@@ -258,10 +275,11 @@ podcast-archiver/
 ├── config.py              # Global configuration + compute_pipeline_hash()
 ├── database/              # Database layer
 │   ├── __init__.py        # Connection pool (psycopg3)
+│   ├── queries.py         # SQL query loader (execute_one, execute_many)
 │   ├── vector_types.py    # Vector512, Vector1536 type aliases
 │   ├── schema/
 │   │   └── schema.sql     # All CREATE TABLE statements
-│   ├── queries/           # SQL query reference files
+│   ├── queries/           # Named SQL queries (use %s placeholders)
 │   │   ├── speakers.sql
 │   │   ├── episodes.sql
 │   │   └── ...

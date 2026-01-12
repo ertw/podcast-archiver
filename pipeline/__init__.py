@@ -7,14 +7,14 @@ Optimized for Apple Silicon with Metal GPU acceleration.
 
 Usage:
     from pipeline import process_episode
-    from sqlalchemy.orm import Session
-    from database import engine
+    from database import pool
     
-    with Session(engine) as session:
+    with pool.connection() as conn:
         episode = process_episode(
             audio_path="./episode.mp3",
-            session=session
+            conn=conn
         )
+        conn.commit()
 
 Components:
     - audio: FFmpeg normalization and metadata extraction

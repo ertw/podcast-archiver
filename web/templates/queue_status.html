@@ -22,8 +22,6 @@
     </thead>
     <tbody>
         {% for job in jobs %}
-        {% set episode = job.feed_episode %}
-        {% set series = episode.series if episode else none %}
         <tr style="border-bottom: 1px solid var(--border);">
             <td style="padding: 1rem;">
                 {% if job.status == 'pending' %}
@@ -33,17 +31,17 @@
                 {% endif %}
             </td>
             <td style="padding: 1rem;">
-                {% if episode %}
-                <a href="/feeds/{{ series.id if series else '' }}" style="color: var(--accent); text-decoration: none;">
-                    {{ episode.title }}
-                </a>
+                {% if job.feed_episode_title %}
+                <span style="color: var(--text-primary);">
+                    {{ job.feed_episode_title }}
+                </span>
                 {% else %}
                 <span style="color: var(--text-secondary);">Unknown</span>
                 {% endif %}
             </td>
             <td style="padding: 1rem;">
-                {% if series %}
-                {{ series.title }}
+                {% if job.series_title %}
+                {{ job.series_title }}
                 {% else %}
                 <span style="color: var(--text-secondary);">-</span>
                 {% endif %}

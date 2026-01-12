@@ -11,11 +11,11 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.templating import Jinja2Templates
 from starlette.middleware.base import BaseHTTPMiddleware
-from sqlalchemy import select, func
-from sqlalchemy.orm import Session, selectinload
+import psycopg
+from psycopg.rows import dict_row
 
 from config import get_config
-from database import engine, Speaker, Segment, Episode, Series, FeedEpisode, TranscriptionJob, Pipeline, PipelineRun
+from database import get_conn
 from pipeline.speaker import rename_speaker
 from pipeline.rss import fetch_feed, RSSFetchError
 from pipeline.media import cache_podcast_image, cache_episode_image, get_cached_image_path, MediaDownloadError
@@ -67,15 +67,7 @@ media_dir.mkdir(parents=True, exist_ok=True)
 app.mount("/media", StaticFiles(directory=str(media_dir)), name="media")
 
 
-def get_db():
-    """
-    Database session dependency.
-    
-    Yields:
-        SQLAlchemy session.
-    """
-    with Session(engine) as session:
-        yield session
+# get_conn is imported from database module
 
 
 @app.get("/", response_class=RedirectResponse)
@@ -90,36 +82,43 @@ def root():
 
 
 @app.get("/speakers", response_class=HTMLResponse)
-def list_speakers(request: Request, db: Session = Depends(get_db)):
+def list_speakers(request: Request, conn: psycopg.Connection = Depends(get_conn)):
     """
     List all speakers, unverified first.
     
     Args:
         request: FastAPI request object.
-        db: Database session.
+        conn: Database connection.
         
     Returns:
         HTML template with speakers list.
     """
     # Query speakers with segment counts
-    stmt = (
-        select(
-            Speaker,
-            func.count(Segment.id).label("segment_count")
-        )
-        .outerjoin(Segment, Speaker.id == Segment.speaker_id)
-        .group_by(Speaker.id)
-        .order_by(Speaker.is_verified, Speaker.name)
-    )
-    
-    results = db.execute(stmt).all()
-    
-    speakers = []
-    for speaker, segment_count in results:
-        speakers.append({
-            "speaker": speaker,
-            "segment_count": segment_count or 0,
-        })
+    with conn.cursor() as cur:
+        cur.execute("""
+            SELECT 
+                s.id, s.name, s.embedding_v512, s.embedding_model, s.is_verified,
+                COUNT(seg.id) as segment_count
+            FROM speakers s
+            LEFT JOIN segments seg ON s.id = seg.speaker_id
+            GROUP BY s.id, s.name, s.embedding_v512, s.embedding_model, s.is_verified
+            ORDER BY s.is_verified, s.name
+        """)
+        
+        rows = cur.fetchall()
+        
+        speakers = []
+        for row in rows:
+            speakers.append({
+                "speaker": {
+                    "id": row[0],
+                    "name": row[1],
+                    "embedding_v512": row[2],
+                    "embedding_model": row[3],
+                    "is_verified": row[4],
+                },
+                "segment_count": row[5] or 0,
+            })
     
     return templates.TemplateResponse(
         "speakers.html",
@@ -131,14 +130,14 @@ def list_speakers(request: Request, db: Session = Depends(get_db)):
 
 
 @app.get("/speakers/{speaker_id}", response_class=HTMLResponse)
-def speaker_detail(request: Request, speaker_id: str, db: Session = Depends(get_db)):
+def speaker_detail(request: Request, speaker_id: str, conn: psycopg.Connection = Depends(get_conn)):
     """
     Show speaker detail page with audio samples.
     
     Args:
         request: FastAPI request object.
         speaker_id: Speaker UUID string.
-        db: Database session.
+        conn: Database connection.
         
     Returns:
         HTML template with speaker details and segments.
@@ -151,26 +150,48 @@ def speaker_detail(request: Request, speaker_id: str, db: Session = Depends(get_
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid speaker ID format")
     
-    speaker = db.get(Speaker, speaker_uuid)
-    if speaker is None:
-        raise HTTPException(status_code=404, detail="Speaker not found")
-    
-    # Get sample segments for this speaker (limit to 10 for review)
-    stmt = (
-        select(Segment)
-        .join(Episode, Segment.episode_id == Episode.id)
-        .where(Segment.speaker_id == speaker_uuid)
-        .order_by(Segment.start_time)
-        .limit(10)
-    )
-    
-    segments = db.execute(stmt).scalars().all()
-    
-    # Get segment count
-    segment_count = db.scalar(
-        select(func.count(Segment.id))
-        .where(Segment.speaker_id == speaker_uuid)
-    ) or 0
+    with conn.cursor() as cur:
+        cur.execute("SELECT * FROM speakers WHERE id = %s", [speaker_uuid])
+        row = cur.fetchone()
+        
+        if row is None:
+            raise HTTPException(status_code=404, detail="Speaker not found")
+        
+        speaker = {
+            "id": row[0],
+            "name": row[1],
+            "embedding_v512": row[2],
+            "embedding_model": row[3],
+            "is_verified": row[4],
+        }
+        
+        # Get sample segments for this speaker (limit to 10 for review)
+        cur.execute("""
+            SELECT seg.*, e.title as episode_title, e.file_path as episode_file_path
+            FROM segments seg
+            JOIN episodes e ON seg.episode_id = e.id
+            WHERE seg.speaker_id = %s
+            ORDER BY seg.start_time
+            LIMIT 10
+        """, [speaker_uuid])
+        
+        segment_rows = cur.fetchall()
+        segments = [{
+            "id": r[0],
+            "pipeline_run_id": r[1],
+            "episode_id": r[2],
+            "speaker_id": r[3],
+            "start_time": r[4],
+            "end_time": r[5],
+            "text": r[6],
+            "text_embedding_v1536": r[7],
+            "episode_title": r[8],
+            "episode_file_path": r[9],
+        } for r in segment_rows]
+        
+        # Get segment count
+        cur.execute("SELECT COUNT(*) FROM segments WHERE speaker_id = %s", [speaker_uuid])
+        segment_count = cur.fetchone()[0] or 0
     
     return templates.TemplateResponse(
         "speaker_detail.html",
@@ -187,7 +208,7 @@ def speaker_detail(request: Request, speaker_id: str, db: Session = Depends(get_
 def rename_speaker_endpoint(
     speaker_id: str,
     name: str = Form(...),
-    db: Session = Depends(get_db),
+    conn: psycopg.Connection = Depends(get_conn),
 ):
     """
     Rename a speaker (htmx partial response).
@@ -195,7 +216,7 @@ def rename_speaker_endpoint(
     Args:
         speaker_id: Speaker UUID string.
         name: New speaker name.
-        db: Database session.
+        conn: Database connection.
         
     Returns:
         HTML fragment with updated speaker name.
@@ -212,15 +233,15 @@ def rename_speaker_endpoint(
         raise HTTPException(status_code=400, detail="Name cannot be empty")
     
     try:
-        speaker = rename_speaker(db, speaker_uuid, name.strip(), verify=True)
-        db.commit()
+        speaker = rename_speaker(conn, speaker_uuid, name.strip(), verify=True)
+        conn.commit()
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
     
     # Return HTML fragment for htmx to swap in
-    verified_class = "verified" if speaker.is_verified else ""
+    verified_class = "verified" if speaker["is_verified"] else ""
     return HTMLResponse(
-        f'<span id="speaker-name" class="speaker-name {verified_class}">{speaker.name}</span>'
+        f'<span id="speaker-name" class="speaker-name {verified_class}">{speaker["name"]}</span>'
     )
 
 
@@ -229,18 +250,20 @@ def rename_speaker_endpoint(
 # ============================================================================
 
 @app.get("/feeds", response_class=HTMLResponse)
-def list_feeds(request: Request, db: Session = Depends(get_db)):
+def list_feeds(request: Request, conn: psycopg.Connection = Depends(get_conn)):
     """
     List all RSS feeds with cover images.
     
     Args:
         request: FastAPI request object.
-        db: Database session.
+        conn: Database connection.
         
     Returns:
         HTML template with feeds list.
     """
-    feeds = db.execute(select(Series).where(Series.rss_url.isnot(None))).scalars().all()
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute("SELECT * FROM series WHERE rss_url IS NOT NULL ORDER BY title")
+        feeds = cur.fetchall()
     
     return templates.TemplateResponse(
         "feeds.html",
@@ -252,7 +275,7 @@ def list_feeds(request: Request, db: Session = Depends(get_db)):
 
 
 @app.post("/feeds", response_class=RedirectResponse)
-def add_feed(rss_url: str = Form(...), db: Session = Depends(get_db)):
+def add_feed(rss_url: str = Form(...), conn: psycopg.Connection = Depends(get_conn)):
     """
     Add a new RSS feed and fetch episodes.
     
@@ -271,10 +294,12 @@ def add_feed(rss_url: str = Form(...), db: Session = Depends(get_db)):
     
     # Check if feed already exists
     _log("Checking for existing feed...")
-    existing = db.scalar(select(Series).where(Series.rss_url == rss_url))
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute("SELECT * FROM series WHERE rss_url = %s", [rss_url])
+        existing = cur.fetchone()
     if existing:
-        _log(f"Feed already exists: {existing.title}")
-        raise HTTPException(status_code=400, detail=f"Feed already exists: {existing.title}")
+        _log(f"Feed already exists: {existing['title']}")
+        raise HTTPException(status_code=400, detail=f"Feed already exists: {existing['title']}")
     
     try:
         # Fetch and parse RSS feed
@@ -283,31 +308,40 @@ def add_feed(rss_url: str = Form(...), db: Session = Depends(get_db)):
         feed_info, all_episodes = fetch_feed(rss_url)
         _log(f"RSS fetch complete in {time.time() - fetch_start:.2f}s - Found {len(all_episodes)} episodes")
         
-        # TODO: Remove this limit after testing
-        MAX_EPISODES = 5
-        episodes = all_episodes[:MAX_EPISODES]
-        _log(f"⚠️  DEBUG MODE: Limiting to first {MAX_EPISODES} episodes (out of {len(all_episodes)})")
+        # Limit episodes if MAX_FEED_EPISODES is set (0 = unlimited)
+        config = get_config()
+        if config.max_feed_episodes > 0:
+            episodes = all_episodes[:config.max_feed_episodes]
+            _log(f"Limiting to first {config.max_feed_episodes} episodes (out of {len(all_episodes)}) - set MAX_FEED_EPISODES=0 for unlimited")
+        else:
+            episodes = all_episodes
+            _log(f"Importing all {len(all_episodes)} episodes")
         
         # Create or get series
         _log(f"Creating series: {feed_info.title}")
-        series = Series(
-            title=feed_info.title,
-            author=feed_info.author,
-            rss_url=rss_url,
-            image_url=feed_info.image_url,
-            last_fetched=datetime.utcnow(),
-        )
-        db.add(series)
-        db.flush()
-        _log(f"Series created with ID: {series.id}")
+        with conn.cursor(row_factory=dict_row) as cur:
+            cur.execute("""
+                INSERT INTO series (title, author, rss_url, image_url, last_fetched)
+                VALUES (%s, %s, %s, %s, %s)
+                RETURNING *
+            """, [
+                feed_info.title,
+                feed_info.author,
+                rss_url,
+                feed_info.image_url,
+                datetime.utcnow(),
+            ])
+            series = cur.fetchone()
+        _log(f"Series created with ID: {series['id']}")
         
         # Cache podcast image if available
         if feed_info.image_url:
             try:
                 _log(f"Caching podcast cover image...")
                 img_start = time.time()
-                cached_path = cache_podcast_image(str(series.id), feed_info.image_url)
-                series.image_cached_path = cached_path
+                cached_path = cache_podcast_image(str(series['id']), feed_info.image_url)
+                with conn.cursor() as cur:
+                    cur.execute("UPDATE series SET image_cached_path = %s WHERE id = %s", [cached_path, series['id']])
                 _log(f"Podcast image cached in {time.time() - img_start:.2f}s")
             except MediaDownloadError as e:
                 _log(f"WARNING: Failed to cache podcast image: {e}")
@@ -323,34 +357,45 @@ def add_feed(rss_url: str = Form(...), db: Session = Depends(get_db)):
                 _log(f"  Processing episode {idx}/{len(episodes)}: {ep_info.title[:50]}...")
             
             # Check if episode already exists by GUID
-            existing_ep = db.scalar(
-                select(FeedEpisode).where(
-                    FeedEpisode.series_id == series.id,
-                    FeedEpisode.guid == ep_info.guid
-                )
-            )
+            with conn.cursor(row_factory=dict_row) as cur:
+                cur.execute("""
+                    SELECT * FROM feed_episodes 
+                    WHERE series_id = %s AND guid = %s
+                """, [series['id'], ep_info.guid])
+                existing_ep = cur.fetchone()
             
             if existing_ep:
                 continue  # Skip duplicates
             
-            feed_episode = FeedEpisode(
-                series_id=series.id,
-                guid=ep_info.guid,
-                title=ep_info.title,
-                description=ep_info.description,
-                audio_url=ep_info.audio_url,
-                image_url=ep_info.image_url,
-                duration_seconds=ep_info.duration_seconds,
-                pub_date=ep_info.pub_date,
-            )
-            db.add(feed_episode)
+            # Insert feed episode
+            with conn.cursor(row_factory=dict_row) as cur:
+                cur.execute("""
+                    INSERT INTO feed_episodes (
+                        series_id, guid, title, description, audio_url, 
+                        image_url, duration_seconds, pub_date
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    RETURNING *
+                """, [
+                    series['id'],
+                    ep_info.guid,
+                    ep_info.title,
+                    ep_info.description,
+                    ep_info.audio_url,
+                    ep_info.image_url,
+                    ep_info.duration_seconds,
+                    ep_info.pub_date,
+                ])
+                feed_episode = cur.fetchone()
             episodes_created += 1
             
             # Cache episode image if available
             if ep_info.image_url:
                 try:
-                    cached_path = cache_episode_image(str(series.id), str(feed_episode.id), ep_info.image_url)
-                    feed_episode.image_cached_path = cached_path
+                    cached_path = cache_episode_image(str(series['id']), str(feed_episode['id']), ep_info.image_url)
+                    with conn.cursor() as cur:
+                        cur.execute("UPDATE feed_episodes SET image_cached_path = %s WHERE id = %s", 
+                                  [cached_path, feed_episode['id']])
                     images_cached += 1
                 except MediaDownloadError as e:
                     images_failed += 1
@@ -363,13 +408,13 @@ def add_feed(rss_url: str = Form(...), db: Session = Depends(get_db)):
         
         _log("Committing to database...")
         commit_start = time.time()
-        db.commit()
+        conn.commit()
         _log(f"Database commit complete in {time.time() - commit_start:.2f}s")
         
         total_elapsed = time.time() - total_start
         _log(f"=== Feed added successfully in {total_elapsed:.2f}s ===")
         
-        return RedirectResponse(url=f"/feeds/{series.id}", status_code=303)
+        return RedirectResponse(url=f"/feeds/{series['id']}", status_code=303)
         
     except RSSFetchError as e:
         _log(f"ERROR: RSS fetch failed: {e}")
@@ -377,7 +422,7 @@ def add_feed(rss_url: str = Form(...), db: Session = Depends(get_db)):
 
 
 @app.get("/feeds/{feed_id}", response_class=HTMLResponse)
-def feed_detail(request: Request, feed_id: str, page: int = 1, db: Session = Depends(get_db)):
+def feed_detail(request: Request, feed_id: str, page: int = 1, conn: psycopg.Connection = Depends(get_conn)):
     """
     Show feed detail with paginated episodes.
     
@@ -398,35 +443,38 @@ def feed_detail(request: Request, feed_id: str, page: int = 1, db: Session = Dep
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid feed ID format")
     
-    feed = db.get(Series, feed_uuid)
-    if feed is None or feed.rss_url is None:
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute("SELECT * FROM series WHERE id = %s", [feed_uuid])
+        feed = cur.fetchone()
+    if feed is None or feed['rss_url'] is None:
         raise HTTPException(status_code=404, detail="Feed not found")
     
     # Paginate episodes (20 per page)
     per_page = 20
     offset = (page - 1) * per_page
     
-    stmt = (
-        select(FeedEpisode)
-        .where(FeedEpisode.series_id == feed_uuid)
-        .options(selectinload(FeedEpisode.transcription_jobs))
-        .order_by(FeedEpisode.pub_date.desc().nulls_last(), FeedEpisode.id.desc())
-        .offset(offset)
-        .limit(per_page)
-    )
-    
-    episodes = db.execute(stmt).scalars().all()
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute("""
+            SELECT fe.*, 
+                   COALESCE(json_agg(tj.*) FILTER (WHERE tj.id IS NOT NULL), '[]') as transcription_jobs
+            FROM feed_episodes fe
+            LEFT JOIN transcription_jobs tj ON tj.feed_episode_id = fe.id
+            WHERE fe.series_id = %s
+            GROUP BY fe.id
+            ORDER BY fe.pub_date DESC NULLS LAST, fe.id DESC
+            OFFSET %s LIMIT %s
+        """, [feed_uuid, offset, per_page])
+        episodes = cur.fetchall()
     
     # Get total count for pagination
-    total_count = db.scalar(
-        select(func.count(FeedEpisode.id))
-        .where(FeedEpisode.series_id == feed_uuid)
-    ) or 0
+    with conn.cursor() as cur:
+        cur.execute("SELECT COUNT(*) FROM feed_episodes WHERE series_id = %s", [feed_uuid])
+        total_count = cur.fetchone()[0] or 0
     
     total_pages = (total_count + per_page - 1) // per_page
     
     # Get active pipelines for dropdown
-    pipelines = list_active_pipelines(db)
+    pipelines = list_active_pipelines(conn)
     
     return templates.TemplateResponse(
         "feed_detail.html",
@@ -443,7 +491,7 @@ def feed_detail(request: Request, feed_id: str, page: int = 1, db: Session = Dep
 
 
 @app.post("/feeds/{feed_id}/delete", response_class=RedirectResponse)
-def delete_feed(feed_id: str, db: Session = Depends(get_db)):
+def delete_feed(feed_id: str, conn: psycopg.Connection = Depends(get_conn)):
     """
     Delete a feed and all its episodes.
     
@@ -462,18 +510,21 @@ def delete_feed(feed_id: str, db: Session = Depends(get_db)):
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid feed ID format")
     
-    feed = db.get(Series, feed_uuid)
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute("SELECT * FROM series WHERE id = %s", [feed_uuid])
+        feed = cur.fetchone()
     if feed is None:
         raise HTTPException(status_code=404, detail="Feed not found")
     
-    db.delete(feed)
-    db.commit()
+    with conn.cursor() as cur:
+        cur.execute("DELETE FROM series WHERE id = %s", [feed_uuid])
+    conn.commit()
     
     return RedirectResponse(url="/feeds", status_code=303)
 
 
 @app.post("/feeds/{feed_id}/refresh", response_class=RedirectResponse)
-def refresh_feed(feed_id: str, db: Session = Depends(get_db)):
+def refresh_feed(feed_id: str, conn: psycopg.Connection = Depends(get_conn)):
     """
     Re-fetch RSS feed and discover new episodes.
     
@@ -492,34 +543,44 @@ def refresh_feed(feed_id: str, db: Session = Depends(get_db)):
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid feed ID format")
     
-    feed = db.get(Series, feed_uuid)
-    if feed is None or feed.rss_url is None:
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute("SELECT * FROM series WHERE id = %s", [feed_uuid])
+        feed = cur.fetchone()
+    if feed is None or feed['rss_url'] is None:
         raise HTTPException(status_code=404, detail="Feed not found")
     
     try:
         # Fetch and parse RSS feed
-        feed_info, episodes = fetch_feed(feed.rss_url)
+        feed_info, episodes = fetch_feed(feed['rss_url'])
         
         # Update feed metadata
-        feed.title = feed_info.title
-        feed.author = feed_info.author
-        feed.image_url = feed_info.image_url
-        feed.last_fetched = datetime.utcnow()
+        with conn.cursor() as cur:
+            cur.execute("""
+                UPDATE series 
+                SET title = %s, author = %s, image_url = %s, last_fetched = %s
+                WHERE id = %s
+            """, [
+                feed_info.title,
+                feed_info.author,
+                feed_info.image_url,
+                datetime.utcnow(),
+                feed_uuid,
+            ])
         
         # Update cached image if URL changed
-        if feed_info.image_url and feed_info.image_url != feed.image_url:
+        if feed_info.image_url and feed_info.image_url != feed['image_url']:
             try:
-                cached_path = cache_podcast_image(str(feed.id), feed_info.image_url)
-                feed.image_cached_path = cached_path
+                cached_path = cache_podcast_image(str(feed['id']), feed_info.image_url)
+                with conn.cursor() as cur:
+                    cur.execute("UPDATE series SET image_cached_path = %s WHERE id = %s", 
+                              [cached_path, feed_uuid])
             except MediaDownloadError as e:
                 print(f"Warning: Failed to cache podcast image: {e}")
         
         # Get existing GUIDs to avoid duplicates
-        existing_guids_result = db.execute(
-            select(FeedEpisode.guid)
-            .where(FeedEpisode.series_id == feed_uuid)
-        ).scalars().all()
-        existing_guids = set(existing_guids_result)
+        with conn.cursor() as cur:
+            cur.execute("SELECT guid FROM feed_episodes WHERE series_id = %s", [feed_uuid])
+            existing_guids = {row[0] for row in cur.fetchall()}
         
         # Add new episodes
         new_count = 0
@@ -527,37 +588,47 @@ def refresh_feed(feed_id: str, db: Session = Depends(get_db)):
             if ep_info.guid in existing_guids:
                 continue
             
-            feed_episode = FeedEpisode(
-                series_id=feed.id,
-                guid=ep_info.guid,
-                title=ep_info.title,
-                description=ep_info.description,
-                audio_url=ep_info.audio_url,
-                image_url=ep_info.image_url,
-                duration_seconds=ep_info.duration_seconds,
-                pub_date=ep_info.pub_date,
-            )
-            db.add(feed_episode)
+            with conn.cursor(row_factory=dict_row) as cur:
+                cur.execute("""
+                    INSERT INTO feed_episodes (
+                        series_id, guid, title, description, audio_url, 
+                        image_url, duration_seconds, pub_date
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    RETURNING *
+                """, [
+                    feed['id'],
+                    ep_info.guid,
+                    ep_info.title,
+                    ep_info.description,
+                    ep_info.audio_url,
+                    ep_info.image_url,
+                    ep_info.duration_seconds,
+                    ep_info.pub_date,
+                ])
+                feed_episode = cur.fetchone()
             new_count += 1
             
             # Cache episode image if available
             if ep_info.image_url:
                 try:
-                    cached_path = cache_episode_image(str(feed.id), str(feed_episode.id), ep_info.image_url)
-                    feed_episode.image_cached_path = cached_path
+                    cached_path = cache_episode_image(str(feed['id']), str(feed_episode['id']), ep_info.image_url)
+                    with conn.cursor() as cur:
+                        cur.execute("UPDATE feed_episodes SET image_cached_path = %s WHERE id = %s", 
+                                  [cached_path, feed_episode['id']])
                 except MediaDownloadError as e:
                     print(f"Warning: Failed to cache episode image: {e}")
         
-        db.commit()
+        conn.commit()
         
-        return RedirectResponse(url=f"/feeds/{feed.id}", status_code=303)
+        return RedirectResponse(url=f"/feeds/{feed['id']}", status_code=303)
         
     except RSSFetchError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
 
 @app.get("/feeds/{feed_id}/episodes", response_class=HTMLResponse)
-def feed_episodes_partial(request: Request, feed_id: str, page: int = 1, db: Session = Depends(get_db)):
+def feed_episodes_partial(request: Request, feed_id: str, page: int = 1, conn: psycopg.Connection = Depends(get_conn)):
     """
     HTMX partial for paginated episode list.
     
@@ -578,19 +649,21 @@ def feed_episodes_partial(request: Request, feed_id: str, page: int = 1, db: Ses
     per_page = 20
     offset = (page - 1) * per_page
     
-    stmt = (
-        select(FeedEpisode)
-        .where(FeedEpisode.series_id == feed_uuid)
-        .options(selectinload(FeedEpisode.transcription_jobs))
-        .order_by(FeedEpisode.pub_date.desc().nulls_last(), FeedEpisode.id.desc())
-        .offset(offset)
-        .limit(per_page)
-    )
-    
-    episodes = db.execute(stmt).scalars().all()
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute("""
+            SELECT fe.*, 
+                   COALESCE(json_agg(tj.*) FILTER (WHERE tj.id IS NOT NULL), '[]') as transcription_jobs
+            FROM feed_episodes fe
+            LEFT JOIN transcription_jobs tj ON tj.feed_episode_id = fe.id
+            WHERE fe.series_id = %s
+            GROUP BY fe.id
+            ORDER BY fe.pub_date DESC NULLS LAST, fe.id DESC
+            OFFSET %s LIMIT %s
+        """, [feed_uuid, offset, per_page])
+        episodes = cur.fetchall()
     
     # Get active pipelines for dropdown
-    pipelines = list_active_pipelines(db)
+    pipelines = list_active_pipelines(conn)
     
     return templates.TemplateResponse(
         "episode_row.html",
@@ -610,7 +683,7 @@ def feed_episodes_partial(request: Request, feed_id: str, page: int = 1, db: Ses
 def queue_episode_transcription(
     episode_id: str,
     pipeline_id: Optional[str] = Form(None),
-    db: Session = Depends(get_db),
+    conn: psycopg.Connection = Depends(get_conn),
 ):
     """
     Queue an episode for transcription.
@@ -631,18 +704,19 @@ def queue_episode_transcription(
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid episode ID format")
     
-    feed_episode = db.get(FeedEpisode, episode_uuid)
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute("SELECT * FROM feed_episodes WHERE id = %s", [episode_uuid])
+        feed_episode = cur.fetchone()
     if feed_episode is None:
         raise HTTPException(status_code=404, detail="Episode not found")
     
     # Check if already has a pending or in_progress job
-    existing_job = db.scalar(
-        select(TranscriptionJob)
-        .where(
-            TranscriptionJob.feed_episode_id == episode_uuid,
-            TranscriptionJob.status.in_(["pending", "in_progress"])
-        )
-    )
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute("""
+            SELECT * FROM transcription_jobs 
+            WHERE feed_episode_id = %s AND status IN ('pending', 'in_progress')
+        """, [episode_uuid])
+        existing_job = cur.fetchone()
     
     if existing_job:
         raise HTTPException(status_code=400, detail="Episode is already queued or being processed")
@@ -651,25 +725,27 @@ def queue_episode_transcription(
     if pipeline_id:
         try:
             pipeline_uuid = UUID(pipeline_id)
-            pipeline = db.get(Pipeline, pipeline_uuid)
+            with conn.cursor(row_factory=dict_row) as cur:
+                cur.execute("SELECT * FROM pipelines WHERE id = %s", [pipeline_uuid])
+                pipeline = cur.fetchone()
             if pipeline is None:
                 raise HTTPException(status_code=404, detail="Pipeline not found")
         except ValueError:
             raise HTTPException(status_code=400, detail="Invalid pipeline ID format")
     else:
-        pipeline = get_default_pipeline(db)
+        pipeline = get_default_pipeline(conn)
     
     # Create transcription job
-    job = TranscriptionJob(
-        feed_episode_id=feed_episode.id,
-        pipeline_id=pipeline.id,
-        status="pending",
-        priority=1000,  # Default priority (FIFO)
-    )
-    db.add(job)
-    db.commit()
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute("""
+            INSERT INTO transcription_jobs (feed_episode_id, pipeline_id, status, priority)
+            VALUES (%s, %s, %s, %s)
+            RETURNING *
+        """, [feed_episode['id'], pipeline['id'], "pending", 1000])
+        job = cur.fetchone()
+    conn.commit()
     
-    return RedirectResponse(url=f"/feeds/{feed_episode.series_id}", status_code=303)
+    return RedirectResponse(url=f"/feeds/{feed_episode['series_id']}", status_code=303)
 
 
 # ============================================================================
@@ -677,7 +753,7 @@ def queue_episode_transcription(
 # ============================================================================
 
 @app.get("/pipelines", response_class=HTMLResponse)
-def list_pipelines(request: Request, db: Session = Depends(get_db)):
+def list_pipelines(request: Request, conn: psycopg.Connection = Depends(get_conn)):
     """
     List all pipelines.
     
@@ -688,7 +764,7 @@ def list_pipelines(request: Request, db: Session = Depends(get_db)):
     Returns:
         HTML template with pipelines list.
     """
-    pipelines = list_active_pipelines(db)
+    pipelines = list_active_pipelines(conn)
     
     return templates.TemplateResponse(
         "pipelines.html",
@@ -708,7 +784,7 @@ def create_pipeline(
     speaker_threshold: float = Form(0.85),
     consolidate_segments: bool = Form(True),
     description: str | None = Form(None),
-    db: Session = Depends(get_db),
+    conn: psycopg.Connection = Depends(get_conn),
 ):
     """
     Create a new pipeline configuration.
@@ -727,7 +803,7 @@ def create_pipeline(
         Redirect to pipelines list.
     """
     pipeline, created = create_or_get_pipeline(
-        db,
+        conn,
         name=name,
         whisper_model=whisper_model,
         diarization_model=diarization_model,
@@ -736,13 +812,13 @@ def create_pipeline(
         consolidate_segments=consolidate_segments,
         description=description,
     )
-    db.commit()
+    conn.commit()
     
     return RedirectResponse(url="/pipelines", status_code=303)
 
 
 @app.get("/pipelines/{pipeline_id}", response_class=HTMLResponse)
-def pipeline_detail(request: Request, pipeline_id: str, db: Session = Depends(get_db)):
+def pipeline_detail(request: Request, pipeline_id: str, conn: psycopg.Connection = Depends(get_conn)):
     """
     Show pipeline detail with runs.
     
@@ -762,15 +838,16 @@ def pipeline_detail(request: Request, pipeline_id: str, db: Session = Depends(ge
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid pipeline ID format")
     
-    pipeline = db.get(Pipeline, pipeline_uuid)
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute("SELECT * FROM pipelines WHERE id = %s", [pipeline_uuid])
+        pipeline = cur.fetchone()
     if pipeline is None:
         raise HTTPException(status_code=404, detail="Pipeline not found")
     
     # Get run count
-    run_count = db.scalar(
-        select(func.count(PipelineRun.id))
-        .where(PipelineRun.pipeline_id == pipeline_uuid)
-    ) or 0
+    with conn.cursor() as cur:
+        cur.execute("SELECT COUNT(*) FROM pipeline_runs WHERE pipeline_id = %s", [pipeline_uuid])
+        run_count = cur.fetchone()[0] or 0
     
     return templates.TemplateResponse(
         "pipeline_detail.html",
@@ -783,7 +860,7 @@ def pipeline_detail(request: Request, pipeline_id: str, db: Session = Depends(ge
 
 
 @app.get("/episodes/{episode_id}/runs", response_class=HTMLResponse)
-def episode_runs(request: Request, episode_id: str, db: Session = Depends(get_db)):
+def episode_runs(request: Request, episode_id: str, conn: psycopg.Connection = Depends(get_conn)):
     """
     Show all pipeline runs for an episode, grouped by pipeline.
     
@@ -803,17 +880,21 @@ def episode_runs(request: Request, episode_id: str, db: Session = Depends(get_db
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid episode ID format")
     
-    episode = db.get(Episode, episode_uuid)
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute("SELECT * FROM episodes WHERE id = %s", [episode_uuid])
+        episode = cur.fetchone()
     if episode is None:
         raise HTTPException(status_code=404, detail="Episode not found")
     
     # Get runs grouped by pipeline
-    runs_by_pipeline = get_episode_runs(db, episode_uuid)
+    runs_by_pipeline = get_episode_runs(conn, episode_uuid)
     
     # Load pipeline details for each group
     pipelines = {}
     for pipeline_id in runs_by_pipeline.keys():
-        pipelines[pipeline_id] = db.get(Pipeline, pipeline_id)
+        with conn.cursor(row_factory=dict_row) as cur:
+            cur.execute("SELECT * FROM pipelines WHERE id = %s", [pipeline_id])
+            pipelines[pipeline_id] = cur.fetchone()
     
     return templates.TemplateResponse(
         "episode_runs.html",
@@ -831,30 +912,36 @@ def episode_runs(request: Request, episode_id: str, db: Session = Depends(get_db
 # ============================================================================
 
 @app.get("/queue", response_class=HTMLResponse)
-def queue_page(request: Request, db: Session = Depends(get_db)):
+def queue_page(request: Request, conn: psycopg.Connection = Depends(get_conn)):
     """
     Queue management page with job list.
     
     Args:
         request: FastAPI request object.
-        db: Database session.
+        conn: Database connection.
         
     Returns:
         HTML template with queue status.
     """
     # Get all jobs ordered by priority, then created_at
-    stmt = (
-        select(TranscriptionJob)
-        .order_by(TranscriptionJob.priority, TranscriptionJob.created_at)
-    )
-    
-    jobs = db.execute(stmt).scalars().all()
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute("""
+            SELECT 
+                tj.*,
+                fe.title as feed_episode_title,
+                s.title as series_title
+            FROM transcription_jobs tj
+            LEFT JOIN feed_episodes fe ON tj.feed_episode_id = fe.id
+            LEFT JOIN series s ON fe.series_id = s.id
+            ORDER BY tj.priority ASC, tj.created_at ASC
+        """)
+        jobs = cur.fetchall()
     
     # Calculate position for pending jobs
-    pending_jobs = [j for j in jobs if j.status == "pending"]
+    pending_jobs = [j for j in jobs if j["status"] == "pending"]
     job_positions = {}
     for idx, job in enumerate(pending_jobs, 1):
-        job_positions[job.id] = idx
+        job_positions[job["id"]] = idx
     
     return templates.TemplateResponse(
         "queue.html",
@@ -867,13 +954,13 @@ def queue_page(request: Request, db: Session = Depends(get_db)):
 
 
 @app.post("/queue/process", response_class=HTMLResponse)
-def process_queue(request: Request, db: Session = Depends(get_db)):
+def process_queue(request: Request, conn: psycopg.Connection = Depends(get_conn)):
     """
     Manually trigger processing of next pending job.
     
     Args:
         request: FastAPI request object.
-        db: Database session.
+        conn: Database connection.
         
     Returns:
         Redirect to queue page with status message.
@@ -882,7 +969,7 @@ def process_queue(request: Request, db: Session = Depends(get_db)):
         HTTPException: If processing fails or queue is empty.
     """
     try:
-        job = process_next_job(db)
+        job = process_next_job(conn)
         
         if job is None:
             return RedirectResponse(url="/queue?message=Queue+is+empty", status_code=303)
@@ -894,31 +981,36 @@ def process_queue(request: Request, db: Session = Depends(get_db)):
 
 
 @app.get("/queue/status", response_class=HTMLResponse)
-def queue_status(request: Request, db: Session = Depends(get_db)):
+def queue_status(request: Request, conn: psycopg.Connection = Depends(get_conn)):
     """
     HTMX partial for queue status updates.
     
     Args:
         request: FastAPI request object.
-        db: Database session.
+        conn: Database connection.
         
     Returns:
         HTML fragment with updated queue status.
     """
     # Get all jobs ordered by priority, then created_at
-    stmt = (
-        select(TranscriptionJob)
-        .options(selectinload(TranscriptionJob.feed_episode).selectinload(FeedEpisode.series))
-        .order_by(TranscriptionJob.priority, TranscriptionJob.created_at)
-    )
-    
-    jobs = db.execute(stmt).scalars().all()
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute("""
+            SELECT 
+                tj.*,
+                fe.title as feed_episode_title,
+                s.title as series_title
+            FROM transcription_jobs tj
+            LEFT JOIN feed_episodes fe ON tj.feed_episode_id = fe.id
+            LEFT JOIN series s ON fe.series_id = s.id
+            ORDER BY tj.priority ASC, tj.created_at ASC
+        """)
+        jobs = cur.fetchall()
     
     # Calculate position for pending jobs
-    pending_jobs = [j for j in jobs if j.status == "pending"]
+    pending_jobs = [j for j in jobs if j["status"] == "pending"]
     job_positions = {}
     for idx, job in enumerate(pending_jobs, 1):
-        job_positions[job.id] = idx
+        job_positions[job["id"]] = idx
     
     return templates.TemplateResponse(
         "queue_status.html",

@@ -1,4 +1,3 @@
-# pipeline/processor.py
 """
 Main pipeline orchestrator.
 Coordinates all processing stages from raw audio to database persistence.
@@ -8,11 +7,10 @@ from datetime import datetime
 from pathlib import Path
 from uuid import UUID
 
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+import psycopg
 
 from config import get_config
-from database import Episode, Series, Segment, Speaker, Pipeline, PipelineRun, FeedEpisode, engine
+from database import pool
 from pipeline.definitions import get_default_pipeline
 from pipeline.audio import normalize_audio, validate_audio_file, get_file_hash
 from pipeline.transcription import transcribe, clear_model_cache as clear_whisper_cache
@@ -29,136 +27,203 @@ from pipeline.exceptions import (
 )
 
 
-def is_already_processed(session: Session, file_path: Path) -> Episode | None:
+def is_already_processed(conn: psycopg.Connection, file_path: Path) -> dict | None:
     """
     Check if a file has already been processed by looking up its content hash.
     
     Args:
-        session: SQLAlchemy session.
+        conn: Database connection.
         file_path: Path to the audio file to check.
         
     Returns:
-        Existing Episode if already processed, None otherwise.
+        Existing episode dict if already processed, None otherwise.
     """
     source_hash = get_file_hash(file_path)
-    stmt = select(Episode).where(Episode.source_hash == source_hash)
-    return session.execute(stmt).scalars().first()
+    with conn.cursor() as cur:
+        cur.execute("SELECT * FROM episodes WHERE source_hash = %s", [source_hash])
+        row = cur.fetchone()
+        if row is None:
+            return None
+        return {
+            "id": row[0],
+            "series_id": row[1],
+            "title": row[2],
+            "publish_date": row[3],
+            "file_path": row[4],
+            "duration_seconds": row[5],
+            "source_hash": row[6],
+        }
 
 
 def get_or_create_series(
-    session: Session,
+    conn: psycopg.Connection,
     metadata: AudioMetadata,
     series_id: UUID | None = None,
-) -> Series:
+) -> dict:
     """
     Get existing series or create new one from metadata.
     
     Args:
-        session: SQLAlchemy session.
+        conn: Database connection.
         metadata: Audio file metadata.
         series_id: Optional explicit series ID to use.
         
     Returns:
-        Series object.
+        Series dict.
     """
-    if series_id is not None:
-        series = session.get(Series, series_id)
-        if series is not None:
-            return series
-    
-    # Try to find by album/show name from metadata
-    series_title = metadata.get_series_title()
-    
-    stmt = select(Series).where(Series.title == series_title)
-    existing = session.execute(stmt).scalars().first()
-    
-    if existing is not None:
-        return existing
-    
-    # Create new series
-    new_series = Series(
-        title=series_title,
-        author=metadata.artist,
-    )
-    session.add(new_series)
-    session.flush()
-    
-    print(f"Created new series: {series_title}")
-    return new_series
+    with conn.cursor() as cur:
+        if series_id is not None:
+            cur.execute("SELECT * FROM series WHERE id = %s", [series_id])
+            row = cur.fetchone()
+            if row is not None:
+                return {
+                    "id": row[0],
+                    "title": row[1],
+                    "author": row[2],
+                    "rss_url": row[3],
+                    "image_url": row[4],
+                    "image_cached_path": row[5],
+                    "last_fetched": row[6],
+                }
+        
+        # Try to find by album/show name from metadata
+        series_title = metadata.get_series_title()
+        
+        cur.execute("SELECT * FROM series WHERE title = %s LIMIT 1", [series_title])
+        row = cur.fetchone()
+        
+        if row is not None:
+            return {
+                "id": row[0],
+                "title": row[1],
+                "author": row[2],
+                "rss_url": row[3],
+                "image_url": row[4],
+                "image_cached_path": row[5],
+                "last_fetched": row[6],
+            }
+        
+        # Create new series
+        cur.execute("""
+            INSERT INTO series (title, author)
+            VALUES (%s, %s)
+            RETURNING *
+        """, [series_title, metadata.artist])
+        
+        row = cur.fetchone()
+        print(f"Created new series: {series_title}")
+        return {
+            "id": row[0],
+            "title": row[1],
+            "author": row[2],
+            "rss_url": row[3],
+            "image_url": row[4],
+            "image_cached_path": row[5],
+            "last_fetched": row[6],
+        }
 
 
 def get_or_create_episode(
-    session: Session,
-    feed_episode: FeedEpisode,
+    conn: psycopg.Connection,
+    feed_episode: dict | None,
     wav_path: Path,
     metadata: AudioMetadata,
     source_hash: str,
     series_id: UUID,
-) -> Episode:
+) -> dict:
     """
     Get existing episode or create new one from feed episode and audio.
     
     Args:
-        session: SQLAlchemy session.
-        feed_episode: FeedEpisode that triggered this processing.
+        conn: Database connection.
+        feed_episode: FeedEpisode dict that triggered this processing (or None).
         wav_path: Path to normalized WAV file.
         metadata: Audio metadata.
         source_hash: Content hash of source audio file.
         series_id: Series ID to assign.
         
     Returns:
-        Episode object (existing or newly created).
+        Episode dict (existing or newly created).
     """
-    # Check if episode already exists for this feed_episode
-    if feed_episode.episode_id:
-        episode = session.get(Episode, feed_episode.episode_id)
-        if episode:
-            return episode
-    
-    # Check by source hash
-    if source_hash:
-        existing = session.scalar(
-            select(Episode).where(Episode.source_hash == source_hash)
-        )
-        if existing:
-            # Link feed_episode to existing episode
-            feed_episode.episode_id = existing.id
-            return existing
-    
-    # Create new episode
-    episode = Episode(
-        series_id=series_id,
-        title=metadata.get_episode_title() or feed_episode.title,
-        publish_date=metadata.date or feed_episode.pub_date,
-        file_path=str(wav_path),
-        duration_seconds=metadata.duration_seconds or feed_episode.duration_seconds,
-        source_hash=source_hash,
-    )
-    session.add(episode)
-    session.flush()
-    return episode
+    with conn.cursor() as cur:
+        # Check if episode already exists for this feed_episode
+        if feed_episode and feed_episode.get("episode_id"):
+            cur.execute("SELECT * FROM episodes WHERE id = %s", [feed_episode["episode_id"]])
+            row = cur.fetchone()
+            if row:
+                return {
+                    "id": row[0],
+                    "series_id": row[1],
+                    "title": row[2],
+                    "publish_date": row[3],
+                    "file_path": row[4],
+                    "duration_seconds": row[5],
+                    "source_hash": row[6],
+                }
+        
+        # Check by source hash
+        if source_hash:
+            cur.execute("SELECT * FROM episodes WHERE source_hash = %s", [source_hash])
+            row = cur.fetchone()
+            if row:
+                episode_dict = {
+                    "id": row[0],
+                    "series_id": row[1],
+                    "title": row[2],
+                    "publish_date": row[3],
+                    "file_path": row[4],
+                    "duration_seconds": row[5],
+                    "source_hash": row[6],
+                }
+                # Link feed_episode to existing episode
+                if feed_episode:
+                    cur.execute("UPDATE feed_episodes SET episode_id = %s WHERE id = %s", 
+                              [episode_dict["id"], feed_episode["id"]])
+                return episode_dict
+        
+        # Create new episode
+        title = metadata.get_episode_title() or (feed_episode["title"] if feed_episode else "Untitled")
+        publish_date = metadata.date or (feed_episode["pub_date"] if feed_episode else None)
+        duration = metadata.duration_seconds or (feed_episode["duration_seconds"] if feed_episode else None)
+        
+        cur.execute("""
+            INSERT INTO episodes (series_id, title, publish_date, file_path, duration_seconds, source_hash)
+            VALUES (%s, %s, %s, %s, %s, %s)
+            RETURNING *
+        """, [series_id, title, publish_date, str(wav_path), duration, source_hash])
+        
+        row = cur.fetchone()
+        return {
+            "id": row[0],
+            "series_id": row[1],
+            "title": row[2],
+            "publish_date": row[3],
+            "file_path": row[4],
+            "duration_seconds": row[5],
+            "source_hash": row[6],
+        }
 
 
 def run_pipeline(
     audio_path: Path | str,
-    pipeline: Pipeline,
-    episode: Episode,
-    session: Session,
-) -> PipelineRun:
+    pipeline: dict,
+    episode: dict,
+    conn: psycopg.Connection,
+) -> dict:
     """
     Execute a pipeline on an episode.
     
     Creates a PipelineRun record and produces Segments attached to that run.
-    Uses configuration from the Pipeline object for model selection and parameters.
+    Uses configuration from the pipeline dict for model selection and parameters.
     
     Args:
         audio_path: Path to input audio file (MP3, M4A, etc.)
-        pipeline: Pipeline configuration to use.
-        episode: Episode to process (must already exist in database).
-        session: SQLAlchemy session.
+        pipeline: Pipeline configuration dict to use.
+        episode: Episode dict to process (must already exist in database).
+        conn: Database connection.
         
     Returns:
-        PipelineRun object with status, metrics, and attached segments.
+        PipelineRun dict with status, metrics, and attached segments.
         
     Raises:
         PipelineError: If any processing stage fails.
@@ -178,13 +243,26 @@ def run_pipeline(
         )
     
     # Create run record
-    run = PipelineRun(
-        episode_id=episode.id,
-        pipeline_id=pipeline.id,
-        status="running",
-    )
-    session.add(run)
-    session.flush()
+    with conn.cursor() as cur:
+        cur.execute("""
+            INSERT INTO pipeline_runs (episode_id, pipeline_id, status, started_at)
+            VALUES (%s, %s, %s, %s)
+            RETURNING *
+        """, [episode["id"], pipeline["id"], "running", datetime.utcnow()])
+        
+        run_row = cur.fetchone()
+        run = {
+            "id": run_row[0],
+            "episode_id": run_row[1],
+            "pipeline_id": run_row[2],
+            "status": run_row[3],
+            "error_message": run_row[4],
+            "started_at": run_row[5],
+            "completed_at": run_row[6],
+            "processing_time_seconds": run_row[7],
+            "num_segments": run_row[8],
+            "num_speakers": run_row[9],
+        }
     
     try:
         # Stage 1: Audio Normalization
@@ -193,12 +271,12 @@ def run_pipeline(
         print(f"      → Converted to WAV: {wav_path}")
         
         # Stage 2: Transcription
-        print(f"[2/6] Transcribing with {pipeline.whisper_model}...")
+        print(f"[2/6] Transcribing with {pipeline['whisper_model']}...")
         transcript = transcribe(wav_path)
         print(f"      → {len(transcript.segments)} segments, {len(transcript.all_words)} words")
         
         # Stage 3: Diarization
-        print(f"[3/6] Diarizing with {pipeline.diarization_model}...")
+        print(f"[3/6] Diarizing with {pipeline['diarization_model']}...")
         try:
             diarization_result = diarize(wav_path)
             print(f"      → {diarization_result.num_speakers} speakers detected")
@@ -216,21 +294,21 @@ def run_pipeline(
                 diarization_result,
             )
             
-            if pipeline.consolidate_segments:
+            if pipeline["consolidate_segments"]:
                 merged_segments = merge_consecutive_same_speaker(merged_segments)
             
             print(f"      → {len(merged_segments)} merged segments")
             
             # Get speaker mapping using pipeline's embedding model
             speaker_mapping = get_speaker_mapping(
-                session,
+                conn,
                 diarization_result.embeddings,
-                embedding_model=pipeline.embedding_model,
-                threshold=pipeline.speaker_similarity_threshold,
+                embedding_model=pipeline["embedding_model"],
+                threshold=pipeline["speaker_similarity_threshold"],
             )
         else:
             # No diarization - treat as single speaker
-            unknown_speaker = get_or_create_unknown_speaker(session, pipeline.embedding_model)
+            unknown_speaker = get_or_create_unknown_speaker(conn, pipeline["embedding_model"])
             
             # Create segments from transcript
             merged_segments = []
@@ -250,60 +328,64 @@ def run_pipeline(
         # Stage 5: Persist segments to database
         print(f"[5/6] Saving segments to database...")
         
-        # Get unique speakers for metrics
-        unique_speakers = set(speaker_mapping.values())
+        # Get unique speakers for metrics (use IDs since dicts are unhashable)
+        unique_speakers = set(speaker["id"] for speaker in speaker_mapping.values())
         
         # Create segments attached to run
-        segments = []
-        for seg in merged_segments:
-            speaker = speaker_mapping.get(seg.speaker_label)
-            
-            segment = Segment(
-                pipeline_run_id=run.id,
-                episode_id=episode.id,
-                speaker_id=speaker.id if speaker else None,
-                start_time=seg.start,
-                end_time=seg.end,
-                text=seg.text,
-            )
-            segments.append(segment)
-        
-        session.add_all(segments)
-        session.flush()
+        with conn.cursor() as cur:
+            for seg in merged_segments:
+                speaker = speaker_mapping.get(seg.speaker_label)
+                speaker_id = speaker["id"] if speaker else None
+                
+                cur.execute("""
+                    INSERT INTO segments (pipeline_run_id, episode_id, speaker_id, start_time, end_time, text, text_embedding_v1536)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s)
+                """, [run["id"], episode["id"], speaker_id, seg.start, seg.end, seg.text, None])
         
         # Update run status and metrics
-        run.status = "completed"
-        run.completed_at = datetime.utcnow()
-        run.processing_time_seconds = time.time() - start_time
-        run.num_segments = len(merged_segments)
-        run.num_speakers = len(unique_speakers)
+        processing_time = time.time() - start_time
+        with conn.cursor() as cur:
+            cur.execute("""
+                UPDATE pipeline_runs 
+                SET status = %s, completed_at = %s, processing_time_seconds = %s,
+                    num_segments = %s, num_speakers = %s
+                WHERE id = %s
+            """, ["completed", datetime.utcnow(), processing_time, len(merged_segments), len(unique_speakers), run["id"]])
+        
+        run["status"] = "completed"
+        run["completed_at"] = datetime.utcnow()
+        run["processing_time_seconds"] = processing_time
+        run["num_segments"] = len(merged_segments)
+        run["num_speakers"] = len(unique_speakers)
         
         print(f"[6/6] Pipeline run completed")
-        print(f"✅ Completed in {run.processing_time_seconds:.1f}s")
-        print(f"   Episode: {episode.title}")
-        print(f"   Segments: {run.num_segments}")
-        print(f"   Speakers: {run.num_speakers}")
+        print(f"✅ Completed in {run['processing_time_seconds']:.1f}s")
+        print(f"   Episode: {episode['title']}")
+        print(f"   Segments: {run['num_segments']}")
+        print(f"   Speakers: {run['num_speakers']}")
         
         return run
         
     except Exception as e:
         # Update run status to failed
-        run.status = "failed"
-        run.error_message = str(e)
-        run.completed_at = datetime.utcnow()
-        run.processing_time_seconds = time.time() - start_time
-        session.flush()
+        processing_time = time.time() - start_time
+        with conn.cursor() as cur:
+            cur.execute("""
+                UPDATE pipeline_runs 
+                SET status = %s, error_message = %s, completed_at = %s, processing_time_seconds = %s
+                WHERE id = %s
+            """, ["failed", str(e), datetime.utcnow(), processing_time, run["id"]])
         raise
 
 
 def process_episode(
     audio_path: Path | str,
     series_id: UUID | None = None,
-    session: Session | None = None,
+    conn: psycopg.Connection | None = None,
     skip_diarization: bool = False,
     consolidate_segments: bool = True,
     force_reprocess: bool = False,
-) -> Episode:
+) -> dict:
     """
     Process a podcast episode through the full pipeline.
     
@@ -320,13 +402,13 @@ def process_episode(
     Args:
         audio_path: Path to input audio file (MP3, M4A, etc.)
         series_id: Optional explicit series to assign. Auto-detected if None.
-        session: SQLAlchemy session. Creates one if None.
+        conn: Database connection. Creates one if None.
         skip_diarization: If True, skip speaker diarization (single speaker mode).
         consolidate_segments: If True, merge consecutive same-speaker segments.
         force_reprocess: If True, reprocess even if already in database.
         
     Returns:
-        Persisted Episode object with segments (or existing Episode if skipped).
+        Episode dict with segments (or existing Episode if skipped).
         
     Raises:
         PipelineError: If any processing stage fails.
@@ -345,19 +427,23 @@ def process_episode(
             file_path=audio_path
         )
     
-    # Create session if not provided
-    own_session = session is None
-    if own_session:
-        session = Session(engine)
+    # Create connection if not provided
+    own_conn = conn is None
+    if own_conn:
+        conn = pool.getconn()
     
     try:
         # Stage 0: Check if already processed (deduplication)
         if not force_reprocess:
-            existing = is_already_processed(session, audio_path)
+            existing = is_already_processed(conn, audio_path)
             if existing:
                 print(f"⏭️  Skipping (already processed): {audio_path.name}")
-                print(f"   Episode: {existing.title}")
-                print(f"   Segments: {len(existing.segments)}")
+                print(f"   Episode: {existing['title']}")
+                # Count segments
+                with conn.cursor() as cur:
+                    cur.execute("SELECT COUNT(*) FROM segments WHERE episode_id = %s", [existing["id"]])
+                    segment_count = cur.fetchone()[0] or 0
+                print(f"   Segments: {segment_count}")
                 return existing
         
         # Stage 1: Audio Normalization
@@ -367,8 +453,8 @@ def process_episode(
         
         # Stage 2: Get or create Series
         print(f"[2/6] Resolving series from metadata")
-        series = get_or_create_series(session, metadata, series_id)
-        print(f"      → Series: {series.title}")
+        series = get_or_create_series(conn, metadata, series_id)
+        print(f"      → Series: {series['title']}")
         
         # Stage 3: Transcription
         print(f"[3/6] Transcribing with MLX-Whisper (Metal GPU)...")
@@ -406,14 +492,14 @@ def process_episode(
             # Get speaker mapping
             config = get_config()
             speaker_mapping = get_speaker_mapping(
-                session,
+                conn,
                 diarization_result.embeddings,
                 embedding_model=config.embedding_model,
             )
         else:
             # No diarization - treat as single speaker
             config = get_config()
-            unknown_speaker = get_or_create_unknown_speaker(session, embedding_model=config.embedding_model)
+            unknown_speaker = get_or_create_unknown_speaker(conn, embedding_model=config.embedding_model)
             
             # Create segments from transcript
             merged_segments = []
@@ -434,75 +520,81 @@ def process_episode(
         print(f"[6/6] Saving to database...")
         
         # Create Episode
-        episode = Episode(
-            series_id=series.id,
-            title=metadata.get_episode_title(),
-            publish_date=metadata.date,
-            file_path=str(wav_path),
-            duration_seconds=metadata.duration_seconds,
-            source_hash=source_hash,  # For deduplication
-        )
-        session.add(episode)
-        session.flush()  # Get episode ID
+        episode = get_or_create_episode(conn, None, wav_path, metadata, source_hash, series["id"])
         
         # Get default pipeline for legacy process_episode()
-        default_pipeline = get_default_pipeline(session)
+        default_pipeline = get_default_pipeline(conn)
         
         # Create PipelineRun
-        run = PipelineRun(
-            episode_id=episode.id,
-            pipeline_id=default_pipeline.id,
-            status="completed",
-            started_at=datetime.fromtimestamp(start_time),
-            completed_at=datetime.utcnow(),
-            processing_time_seconds=time.time() - start_time,
-            num_segments=len(merged_segments),
-            num_speakers=len(set(speaker_mapping.values())),
-        )
-        session.add(run)
-        session.flush()
+        with conn.cursor() as cur:
+            cur.execute("""
+                INSERT INTO pipeline_runs (
+                    episode_id, pipeline_id, status, started_at, completed_at,
+                    processing_time_seconds, num_segments, num_speakers
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                RETURNING *
+            """, [
+                episode["id"],
+                default_pipeline["id"],
+                "completed",
+                datetime.fromtimestamp(start_time),
+                datetime.utcnow(),
+                time.time() - start_time,
+                len(merged_segments),
+                len(set(speaker["id"] for speaker in speaker_mapping.values())),
+            ])
+            
+            run_row = cur.fetchone()
+            run = {
+                "id": run_row[0],
+                "episode_id": run_row[1],
+                "pipeline_id": run_row[2],
+                "status": run_row[3],
+                "error_message": run_row[4],
+                "started_at": run_row[5],
+                "completed_at": run_row[6],
+                "processing_time_seconds": run_row[7],
+                "num_segments": run_row[8],
+                "num_speakers": run_row[9],
+            }
         
         # Create Segments attached to run
-        for seg in merged_segments:
-            speaker = speaker_mapping.get(seg.speaker_label)
-            
-            segment = Segment(
-                pipeline_run_id=run.id,
-                episode_id=episode.id,
-                speaker_id=speaker.id if speaker else None,
-                start_time=seg.start,
-                end_time=seg.end,
-                text=seg.text,
-            )
-            session.add(segment)
+        with conn.cursor() as cur:
+            for seg in merged_segments:
+                speaker = speaker_mapping.get(seg.speaker_label)
+                speaker_id = speaker["id"] if speaker else None
+                
+                cur.execute("""
+                    INSERT INTO segments (pipeline_run_id, episode_id, speaker_id, start_time, end_time, text, text_embedding_v1536)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s)
+                """, [run["id"], episode["id"], speaker_id, seg.start, seg.end, seg.text, None])
         
-        session.flush()
-        
-        # Commit if we own the session
-        if own_session:
-            session.commit()
+        # Commit if we own the connection
+        if own_conn:
+            conn.commit()
         
         processing_time = time.time() - start_time
         print(f"✅ Completed in {processing_time:.1f}s")
-        print(f"   Episode: {episode.title}")
+        print(f"   Episode: {episode['title']}")
         print(f"   Segments: {len(merged_segments)}")
         
         return episode
         
     except Exception as e:
-        if own_session:
-            session.rollback()
+        if own_conn:
+            conn.rollback()
         raise
     finally:
-        if own_session:
-            session.close()
+        if own_conn:
+            pool.putconn(conn)
 
 
 def process_batch(
     audio_paths: list[Path | str],
     series_id: UUID | None = None,
     stop_on_error: bool = False,
-) -> dict[str, Episode | Exception]:
+) -> dict[str, dict | Exception]:
     """
     Process multiple audio files.
     
@@ -512,9 +604,9 @@ def process_batch(
         stop_on_error: If True, stop on first error. If False, continue.
         
     Returns:
-        Dict mapping file paths to Episode objects or Exceptions.
+        Dict mapping file paths to episode dicts or Exceptions.
     """
-    results: dict[str, Episode | Exception] = {}
+    results: dict[str, dict | Exception] = {}
     
     for i, path in enumerate(audio_paths, 1):
         path = Path(path)
@@ -533,7 +625,7 @@ def process_batch(
                 break
     
     # Summary
-    successful = sum(1 for r in results.values() if isinstance(r, Episode))
+    successful = sum(1 for r in results.values() if isinstance(r, dict))
     failed = len(results) - successful
     
     print(f"\n{'='*60}")
@@ -545,7 +637,7 @@ def process_batch(
 
 def import_directory(
     directory: Path | str,
-    session: Session | None = None,
+    conn: psycopg.Connection | None = None,
     extensions: set[str] | None = None,
     series_id: UUID | None = None,
     skip_diarization: bool = False,
@@ -558,7 +650,7 @@ def import_directory(
     
     Args:
         directory: Path to directory containing audio files.
-        session: SQLAlchemy session. Creates one if None.
+        conn: Database connection. Creates one if None.
         extensions: Set of file extensions to process. Defaults to {".mp3", ".m4a"}.
         series_id: Optional series ID to assign to all episodes.
         skip_diarization: If True, skip speaker diarization.
@@ -592,10 +684,10 @@ def import_directory(
     
     print(f"Found {len(audio_files)} audio files in {directory}")
     
-    # Create session if not provided
-    own_session = session is None
-    if own_session:
-        session = Session(engine)
+    # Create connection if not provided
+    own_conn = conn is None
+    if own_conn:
+        conn = pool.getconn()
     
     results: dict[str, str] = {}
     processed_count = 0
@@ -610,7 +702,7 @@ def import_directory(
             
             try:
                 # Check if already processed first (quick check)
-                existing = is_already_processed(session, file_path)
+                existing = is_already_processed(conn, file_path)
                 if existing:
                     print(f"⏭️  Skipping (already processed): {file_path.name}")
                     results[str(file_path)] = "skipped"
@@ -621,7 +713,7 @@ def import_directory(
                 episode = process_episode(
                     file_path,
                     series_id=series_id,
-                    session=session,
+                    conn=conn,
                     skip_diarization=skip_diarization,
                     force_reprocess=False,
                 )
@@ -633,18 +725,18 @@ def import_directory(
                 results[str(file_path)] = f"error: {e}"
                 error_count += 1
         
-        # Commit all changes if we own the session
-        if own_session:
-            session.commit()
+        # Commit all changes if we own the connection
+        if own_conn:
+            conn.commit()
             print("\n✅ All changes committed to database")
         
     except Exception as e:
-        if own_session:
-            session.rollback()
+        if own_conn:
+            conn.rollback()
         raise
     finally:
-        if own_session:
-            session.close()
+        if own_conn:
+            pool.putconn(conn)
     
     # Summary
     print(f"\n{'='*60}")

@@ -28,10 +28,20 @@ def run_migration(migration_file: Path) -> None:
     sql_content = migration_file.read_text()
     
     # Get database URL (don't import from database module to avoid creating pool)
-    database_url = os.getenv(
-        "DATABASE_URL",
-        "postgresql://admin:password@localhost:5433/podcasts"
-    )
+    database_url = os.getenv("DATABASE_URL")
+    if not database_url:
+        user = os.getenv("POSTGRES_USER", "admin")
+        password = os.getenv("POSTGRES_PASSWORD")
+        host = os.getenv("POSTGRES_HOST", "localhost")
+        port = os.getenv("POSTGRES_PORT", "5433")
+        db = os.getenv("POSTGRES_DB", "podcasts")
+        
+        if not password:
+            raise RuntimeError(
+                "Database password not configured. "
+                "Set DATABASE_URL or POSTGRES_PASSWORD in .env file."
+            )
+        database_url = f"postgresql://{user}:{password}@{host}:{port}/{db}"
     
     # Connect and execute
     with psycopg.connect(database_url) as conn:
