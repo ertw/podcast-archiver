@@ -127,6 +127,107 @@ def load_embedding_model() -> Inference:
         )
 
 
+def _find_non_overlapping_segments(
+    speaker_label: str,
+    all_turns: list[SpeakerTurn],
+    speaker_segments: list[tuple[float, float]],
+    min_gap: float = 0.3,
+) -> list[tuple[float, float]]:
+    """
+    Filter out segments that overlap with other speakers.
+    
+    Args:
+        speaker_label: The speaker to find clean segments for.
+        all_turns: All speaker turns from diarization.
+        speaker_segments: This speaker's segments.
+        min_gap: Buffer in seconds to consider as overlap zone.
+        
+    Returns:
+        List of segments with no overlap, or all segments if none are clean.
+    """
+    # Get all segments from OTHER speakers
+    other_segments = [
+        (t.start, t.end) for t in all_turns 
+        if t.speaker_label != speaker_label
+    ]
+    
+    if not other_segments:
+        # No other speakers - all segments are clean
+        return speaker_segments
+    
+    clean_segments = []
+    for start, end in speaker_segments:
+        is_clean = True
+        for other_start, other_end in other_segments:
+            # Check if there's overlap (with buffer)
+            # Overlap occurs if segments are not completely separated
+            if not (end + min_gap <= other_start or start - min_gap >= other_end):
+                is_clean = False
+                break
+        if is_clean:
+            clean_segments.append((start, end))
+    
+    # Fallback to all segments if none are clean (better than nothing)
+    return clean_segments if clean_segments else speaker_segments
+
+
+def _extract_averaged_embedding(
+    wav_path: Path,
+    segments: list[tuple[float, float]],
+    inference: Inference,
+    max_segments: int = 3,
+    min_duration: float = 0.5,
+) -> list[float] | None:
+    """
+    Extract embeddings from multiple segments and average them.
+    
+    Args:
+        wav_path: Path to audio file.
+        segments: List of (start, end) tuples, sorted by duration descending.
+        inference: Pre-loaded embedding model.
+        max_segments: Maximum number of segments to use.
+        min_duration: Minimum segment duration in seconds.
+        
+    Returns:
+        Averaged 512-dim embedding, or None if extraction fails.
+    """
+    embeddings_to_average = []
+    
+    # Process segments in order (should already be sorted by duration descending)
+    for start, end in segments[:max_segments]:
+        duration = end - start
+        if duration < min_duration:
+            continue
+        
+        try:
+            embedding_vector = extract_speaker_embedding(
+                wav_path,
+                start,
+                end,
+                inference=inference,
+            )
+            embeddings_to_average.append(embedding_vector)
+        except Exception as e:
+            # Log but continue - try other segments
+            print(f"Warning: Could not extract embedding from segment [{start:.2f}-{end:.2f}]: {e}")
+            continue
+    
+    if not embeddings_to_average:
+        return None
+    
+    # Average the embeddings element-wise
+    if len(embeddings_to_average) == 1:
+        return embeddings_to_average[0]
+    
+    # Average across all extracted embeddings
+    averaged = [
+        sum(e[i] for e in embeddings_to_average) / len(embeddings_to_average)
+        for i in range(len(embeddings_to_average[0]))
+    ]
+    
+    return averaged
+
+
 def extract_speaker_embedding(
     wav_path: Path,
     start: float,
@@ -245,36 +346,54 @@ def diarize(
         embedding_model = load_embedding_model()
         
         for speaker_label, segments in speaker_segments.items():
-            # Use the longest segment for embedding (most representative)
-            longest_segment = max(segments, key=lambda s: s[1] - s[0])
-            start, end = longest_segment
+            # Find non-overlapping segments (clean segments without crosstalk)
+            clean_segments = _find_non_overlapping_segments(
+                speaker_label,
+                turns,
+                segments,
+                min_gap=0.3,
+            )
             
-            # Ensure segment is at least 0.5 seconds for reliable embedding
-            duration = end - start
-            if duration < 0.5:
-                # Try to combine segments if single segment is too short
-                total_duration = sum(s[1] - s[0] for s in segments)
-                if total_duration < 0.5:
-                    # Skip this speaker - not enough audio
-                    continue
-                # Use the longest available
+            # Sort segments by duration (descending) for best quality
+            clean_segments.sort(key=lambda s: s[1] - s[0], reverse=True)
             
-            try:
-                embedding_vector = extract_speaker_embedding(
-                    wav_path,
-                    start,
-                    end,
-                    inference=embedding_model,
-                )
-                
-                embeddings[speaker_label] = SpeakerEmbedding(
-                    speaker_label=speaker_label,
-                    embedding=embedding_vector,
-                )
-            except Exception as e:
-                # Log but continue - some speakers may fail
-                print(f"Warning: Could not extract embedding for {speaker_label}: {e}")
+            # Check if we have enough total audio
+            total_duration = sum(s[1] - s[0] for s in clean_segments)
+            if total_duration < 0.5:
+                # Not enough audio - skip this speaker
+                print(f"Warning: Skipping {speaker_label} - insufficient audio ({total_duration:.2f}s)")
                 continue
+            
+            # Extract averaged embedding from multiple clean segments
+            embedding_vector = _extract_averaged_embedding(
+                wav_path,
+                clean_segments,
+                embedding_model,
+                max_segments=3,
+                min_duration=0.5,
+            )
+            
+            if embedding_vector is None:
+                # Fallback: try original approach with longest segment
+                print(f"Warning: Averaged embedding failed for {speaker_label}, falling back to longest segment")
+                longest_segment = max(segments, key=lambda s: s[1] - s[0])
+                start, end = longest_segment
+                
+                try:
+                    embedding_vector = extract_speaker_embedding(
+                        wav_path,
+                        start,
+                        end,
+                        inference=embedding_model,
+                    )
+                except Exception as e:
+                    print(f"Warning: Could not extract embedding for {speaker_label}: {e}")
+                    continue
+            
+            embeddings[speaker_label] = SpeakerEmbedding(
+                speaker_label=speaker_label,
+                embedding=embedding_vector,
+            )
         
         # Clean up memory
         gc.collect()
